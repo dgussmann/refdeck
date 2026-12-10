@@ -1,0 +1,63 @@
+name: Build macOS (Apple Silicon)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DRD_BUILD_TESTS=ON
+
+      - name: Build plugin (VST3, AU) and self-test
+        run: cmake --build build --config Release -j 4
+
+      - name: Run self-test
+        run: ./build/RefDeckTests
+
+      - name: Sign (ad-hoc) and package
+        run: |
+          DIST="dist/RefDeck"
+          mkdir -p "$DIST"
+          ART="build/RefDeck_artefacts/Release"
+          cp -R "$ART"/VST3/*.vst3 "$DIST/"
+          cp -R "$ART"/AU/*.component "$DIST/"
+          for b in "$DIST"/*.vst3 "$DIST"/*.component; do codesign --force --deep --sign - "$b"; done
+          cp packaging/Install.command packaging/HOW-TO-INSTALL.txt "$DIST/"
+          chmod +x "$DIST/Install.command"
+          file "$DIST/RefDeck.vst3/Contents/MacOS/RefDeck"
+          (cd dist && ditto -c -k --keepParent "RefDeck" "RefDeck-macOS-arm64.zip")
+
+      - name: Validate Audio Unit
+        continue-on-error: true
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "dist/RefDeck"/*.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aufx Rfdk Dgsm | tail -3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RefDeck-macOS-arm64
+          path: dist/RefDeck-macOS-arm64.zip
+          retention-days: 90
+
+      - name: Publish as the "latest" release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest dist/RefDeck-macOS-arm64.zip \
+            --title "RefDeck (latest build)" \
+            --notes "Apple Silicon build of commit ${GITHUB_SHA::7}. Unzip, then run Install.command (see HOW-TO-INSTALL.txt)." --target "$GITHUB_SHA"

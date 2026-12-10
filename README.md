@@ -1,0 +1,39 @@
+# RefDeck
+
+A reference-track A/B plugin (VST3 / AU, Apple Silicon) for comparing your mix against commercial references
+in Ableton: instant switching, loudness matching, overlaid analysis and listening filters.
+
+**Download:** [latest build](https://github.com/dgussmann/refdeck/releases/tag/latest), then unzip and run `Install.command`.
+Put RefDeck **last on your Master track** (after your limiter).
+
+Original design and name; not affiliated with Plugin Alliance or ADPTR Audio.
+
+## What it does
+
+| Area | Features |
+|---|---|
+| **A/B** | **A** = your mix (the plugin's input), **B** = the selected reference. 15 ms crossfade, no clicks. Tab / A / B keys, Up/Down to step through references. Separate A and B level faders. Optional "revert to A when the window closes". |
+| **References** | Unlimited tracks. Drag and drop files or folders, **+ Files**, **+ Folder**. Drag to reorder, sort by name or loudness. WAV, AIFF, FLAC, MP3, M4A/AAC, OGG. Loaded into RAM and resampled to the session rate. |
+| **Playback modes** | **Sync** follows Ableton's timeline (*Sync here* lines up the reference's cue point with the playhead; sync offset in Settings for delay compensation). **Latch** plays with Ableton and resumes where it left off. **Cue** restarts from the cue point on every play or switch to B. **Manual** uses RefDeck's own Play button. |
+| **Cue & loop** | Click the waveform to set the cue. Alt-click jumps without moving the cue. Shift-drag draws a loop (seamless, crossfaded). Scroll to zoom. Cue and loop are remembered per track. |
+| **Loudness matching** | One click: *Match B to A*, *Match A to B*, *Match to target LUFS* (default -14, set in Settings), *Match to quietest*. References are measured offline (BS.1770 integrated). Your mix is measured while Ableton plays, so play a representative section first. All meters and graphs show post-match values. |
+| **Analysis** | Spectrum, Stereo (side share per band), Correlation (per band), Dynamics (peak-to-average per band), Loudness. Graph styles: Plot, Octave, 1/3 octave, Critical bands, Multi-band, chosen per page. Layouts: Single, Dual, Layered. Display range, hold time, FFT tilt. Crosshair frequency readout. |
+| **Loudness meters** | Momentary, short-term, integrated LUFS, true peak (4x oversampled), RMS, PLR, PSR, 60 s short-term history. |
+| **Listening filters** | Click and drag on any graph to hear just that range (release to stop, or press **Hold** to keep it). Scroll to change the width (1-10 octaves). **Spot** = two-octave filter. 36 or 48 dB/oct. 6-slot filter bank (click to recall, Cmd-click to store), saved as presets (in folders) under `~/Library/Application Support/RefDeck/Filter Presets`. |
+| **Other** | Every control is a host parameter (automation / MIDI map in Ableton). Window sizes S/M/L/XL plus free resize, and a compact view. |
+
+## Notes
+
+- References use RAM: about 2.6 MB per stereo minute per track at 48 kHz (a 4-minute song uses about 90 MB).
+- Matching uses your mix's **integrated** loudness since the last *Reset meters*. Reset, play the section you care about, then press Match.
+- The plugin adds no latency. If you hear an offset in Sync mode, adjust *Settings > Sync offset*.
+
+## Building
+
+Push to `main` and GitHub Actions builds, tests and publishes the `latest` release. Local build:
+
+```
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DRD_BUILD_TESTS=ON
+cmake --build build --config Release -j 8
+./build/RefDeckTests
+```

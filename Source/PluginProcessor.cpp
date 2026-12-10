@@ -1,0 +1,640 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+using namespace refdeck;
+
+namespace
+{
+    constexpr int kFadeLen = 256;      // track-switch crossfade (samples)
+    constexpr int kLoopXfade = 256;    // loop wrap crossfade (samples)
+    constexpr double kMaxSeconds = 30.0 * 60.0;
+    constexpr int kThumbPoints = 4000;
+}
+
+RefDeckProcessor::RefDeckProcessor()
+    : AudioProcessor (BusesProperties()
+                          .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "PARAMS", createLayout())
+{
+    formats.registerBasicFormats();
+
+    pMonitorB   = apvts.getRawParameterValue (ParamIDs::monitorB);
+    pRefSelect  = apvts.getRawParameterValue (ParamIDs::refSelect);
+    pLevelA     = apvts.getRawParameterValue (ParamIDs::levelA);
+    pLevelB     = apvts.getRawParameterValue (ParamIDs::levelB);
+    pPlayMode   = apvts.getRawParameterValue (ParamIDs::playMode);
+    pManual     = apvts.getRawParameterValue (ParamIDs::manualPlay);
+    pFilterOn   = apvts.getRawParameterValue (ParamIDs::filterOn);
+    pFilterFreq = apvts.getRawParameterValue (ParamIDs::filterFreq);
+    pFilterWidth= apvts.getRawParameterValue (ParamIDs::filterWidth);
+    pFilterSlope= apvts.getRawParameterValue (ParamIDs::filterSlope);
+
+    meterA.prepare (48000.0);
+    meterB.prepare (48000.0);
+}
+
+RefDeckProcessor::~RefDeckProcessor()
+{
+    loader.removeAllJobs (true, 20000);
+}
+
+juce::AudioProcessorValueTreeState::ParameterLayout RefDeckProcessor::createLayout()
+{
+    using namespace juce;
+    AudioProcessorValueTreeState::ParameterLayout l;
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::monitorB, 1 }, "A/B (B = reference)", false));
+    l.add (std::make_unique<AudioParameterInt>  (ParameterID { ParamIDs::refSelect, 1 }, "Reference track", 1, 64, 1));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::levelA, 1 }, "A level",
+                                                  NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f, AudioParameterFloatAttributes().withLabel ("dB")));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::levelB, 1 }, "B level",
+                                                  NormalisableRange<float> (-24.0f, 12.0f, 0.1f), 0.0f, AudioParameterFloatAttributes().withLabel ("dB")));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::playMode, 1 }, "Playback mode",
+                                                   StringArray { "Sync", "Latch", "Cue", "Manual" }, 0));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::manualPlay, 1 }, "Manual play", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::filterOn, 1 }, "Listen filter", false));
+    NormalisableRange<float> fr (20.0f, 20000.0f);
+    fr.setSkewForCentre (640.0f);
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::filterFreq, 1 }, "Filter centre", fr, 1000.0f,
+                                                  AudioParameterFloatAttributes().withLabel ("Hz")));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::filterWidth, 1 }, "Filter width",
+                                                  NormalisableRange<float> (1.0f, 10.0f, 0.01f), 2.0f, AudioParameterFloatAttributes().withLabel ("oct")));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::filterSlope, 1 }, "Filter slope",
+                                                   StringArray { "36 dB/oct", "48 dB/oct" }, 1));
+    return l;
+}
+
+bool RefDeckProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    const auto out = layouts.getMainOutputChannelSet();
+    if (out != juce::AudioChannelSet::stereo() && out != juce::AudioChannelSet::mono()) return false;
+    return layouts.getMainInputChannelSet() == out;
+}
+
+void RefDeckProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+{
+    const bool rateChanged = std::abs (currentRate.load() - sampleRate) > 0.5;
+    currentRate.store (sampleRate);
+
+    refBuf.setSize (2, samplesPerBlock * 2 + 32, false, false, true);
+    aBuf.setSize (4, samplesPerBlock * 2 + 32, false, false, true); // 0-1 = A copy, 2-3 = old-track crossfade
+
+    meterA.prepare (sampleRate);
+    meterB.prepare (sampleRate);
+    filter.prepare (sampleRate);
+    for (auto* s : { &gainA, &gainB, &bMix }) s->reset (sampleRate, 0.015);
+    gainA.setCurrentAndTargetValue (1.0f);
+    gainB.setCurrentAndTargetValue (1.0f);
+    bMix.setCurrentAndTargetValue (pMonitorB->load() > 0.5f ? 1.0f : 0.0f);
+
+    if (rateChanged)
+        for (auto& t : getTracksSnapshot())
+            startLoad (t);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+void RefDeckProcessor::renderReference (RefTrack* t, float* L, float* R, int n, PlayMode mode, bool playing,
+                                        juce::int64 hostSamples, bool hostTimeValid)
+{
+    const auto& a = *t->audio;
+    const double sr = t->rate;
+    const juce::int64 len = a.getNumSamples();
+    const float* srcL = a.getReadPointer (0);
+    const float* srcR = a.getReadPointer (1);
+
+    juce::int64 ls = (juce::int64) (t->loopStartSec.load() * sr);
+    juce::int64 le = (juce::int64) (t->loopEndSec.load() * sr);
+    ls = juce::jlimit<juce::int64> (0, len, ls);
+    le = juce::jlimit<juce::int64> (0, len, le);
+    const bool loop = t->loopOn.load() && le - ls > 2048;
+
+    juce::int64 pos;
+    if (mode == PlayMode::Sync)
+    {
+        if (! hostTimeValid) return;
+        pos = hostSamples - (juce::int64) std::llround ((syncStartSec.load() - t->cueSec.load()) * sr)
+              + (juce::int64) std::llround (nudgeMs.load() * 0.001 * sr);
+    }
+    else
+        pos = t->playPos.load();
+
+    auto wrap = [&] (juce::int64 p) { return (loop && p >= le) ? ls + (p - ls) % (le - ls) : p; };
+
+    if (! playing)
+    {
+        if (mode == PlayMode::Sync) t->playPos.store (wrap (pos));
+        return;
+    }
+
+    for (int i = 0; i < n; ++i)
+    {
+        pos = wrap (pos);
+        if (pos >= 0 && pos < len)
+        {
+            float l = srcL[pos], r = srcR[pos];
+            if (loop && pos >= le - kLoopXfade && ls >= kLoopXfade)
+            {
+                const float x = (float) (pos - (le - kLoopXfade)) / (float) kLoopXfade;
+                const juce::int64 q = ls - kLoopXfade + (pos - (le - kLoopXfade));
+                l = l * (1.0f - x) + srcL[q] * x;
+                r = r * (1.0f - x) + srcR[q] * x;
+            }
+            L[i] = l; R[i] = r;
+        }
+        ++pos;
+    }
+    t->playPos.store (wrap (pos));
+}
+
+void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+{
+    juce::ScopedNoDenormals noDenormals;
+    const int n = buffer.getNumSamples();
+    if (n <= 0) return;
+    if (refBuf.getNumSamples() < n) return; // host broke its promise; stay silent rather than allocate
+    const double sr = getSampleRate() > 0 ? getSampleRate() : currentRate.load();
+
+    float* L = buffer.getWritePointer (0);
+    float* R = buffer.getNumChannels() > 1 ? buffer.getWritePointer (1) : L;
+
+    // ---- host transport ----
+    bool playing = false, timeValid = false;
+    juce::int64 hostSamples = 0;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+        {
+            playing = pos->getIsPlaying();
+            if (auto ts = pos->getTimeInSamples()) { hostSamples = *ts; timeValid = true; }
+            else if (auto tsec = pos->getTimeInSeconds()) { hostSamples = (juce::int64) std::llround (*tsec * sr); timeValid = true; }
+        }
+    hostPlaying.store (playing);
+    hostTimeSec.store ((double) hostSamples / sr);
+
+    const auto mode = (PlayMode) juce::jlimit (0, 3, (int) pPlayMode->load());
+    const bool manual = pManual->load() > 0.5f;
+    const bool monB = pMonitorB->load() > 0.5f;
+    const bool running = mode == PlayMode::Manual ? manual : playing;
+
+    // ---- A (your mix) ----
+    float* aL = aBuf.getWritePointer (0);
+    float* aR = aBuf.getWritePointer (1);
+    juce::FloatVectorOperations::copy (aL, L, n);
+    juce::FloatVectorOperations::copy (aR, R, n);
+
+    // ---- B (reference) ----
+    refBuf.clear (0, n);
+    float* bL = refBuf.getWritePointer (0);
+    float* bR = refBuf.getWritePointer (1);
+    float trackMatchDb = 0.0f;
+    bool bAudible = false;
+
+    {
+        std::unique_lock<std::mutex> lk (trackLock, std::try_to_lock);
+        if (lk.owns_lock())
+        {
+            const int want = (int) pRefSelect->load() - 1;
+            RefTrack* t = (want >= 0 && want < (int) tracks.size()) ? tracks[(size_t) want].get() : nullptr;
+            auto usable = [sr] (RefTrack* x) { return x && x->state.load() == RefTrack::Ready && x->audio && std::abs (x->rate - sr) < 0.5; };
+
+            RefTrack* old = nullptr;
+            const int wantId = t ? t->id : -1;
+            const bool switched = wantId != activeTrackId;
+            if (switched)
+            {
+                for (auto& x : tracks) if (x->id == activeTrackId) old = x.get();
+                activeTrackId = wantId;
+                meterB.reset();
+            }
+
+            const bool cueTrigger = switched || (monB && ! wasMonitoringB) || (running && ! (mode == PlayMode::Manual ? wasManual : wasPlaying));
+            if (t && mode == PlayMode::Cue && cueTrigger)
+                t->playPos.store ((juce::int64) (t->cueSec.load() * (t->rate > 0 ? t->rate : sr)));
+
+            const auto seek = seekRequest.exchange (-1);
+            if (t && seek >= 0 && mode != PlayMode::Sync) t->playPos.store (seek);
+
+            if (usable (t))
+            {
+                renderReference (t, bL, bR, n, mode, running, hostSamples, timeValid);
+                trackMatchDb = t->matchGainDb.load();
+                bAudible = running;
+            }
+
+            if (switched && old != nullptr && usable (old) && running)
+            {
+                float* xL = aBuf.getWritePointer (2);
+                float* xR = aBuf.getWritePointer (3);
+                juce::FloatVectorOperations::clear (xL, n);
+                juce::FloatVectorOperations::clear (xR, n);
+                renderReference (old, xL, xR, n, mode, running, hostSamples, timeValid);
+                const float oldGain = (float) dbToGain (old->matchGainDb.load());
+                const float newGain = (float) dbToGain (trackMatchDb);
+                const int f = std::min (n, kFadeLen);
+                for (int i = 0; i < n; ++i)
+                {
+                    const float x = i < f ? (float) i / (float) f : 1.0f;
+                    // old track is mixed in at its own match gain relative to the new one
+                    const float og = (1.0f - x) * (newGain > 0 ? oldGain / newGain : 1.0f);
+                    bL[i] = bL[i] * x + xL[i] * og;
+                    bR[i] = bR[i] * x + xR[i] * og;
+                }
+            }
+            else if (switched && running)
+            {
+                const int f = std::min (n, kFadeLen);
+                for (int i = 0; i < f; ++i) { const float x = (float) i / (float) f; bL[i] *= x; bR[i] *= x; }
+            }
+        }
+    }
+    refRunning.store (bAudible);
+    wasPlaying = playing; wasMonitoringB = monB; wasManual = manual;
+
+    // ---- metering (pre-match) ----
+    meterA.process (aL, aR, n, playing || mode == PlayMode::Manual);
+    if (bAudible) meterB.process (bL, bR, n, true);
+
+    // ---- analyser feed (post-match) ----
+    {
+        const float ga = (float) dbToGain (matchGainA.load()), gb = (float) dbToGain (trackMatchDb);
+        float* tL = aBuf.getWritePointer (2);
+        float* tR = aBuf.getWritePointer (3);
+        juce::FloatVectorOperations::multiply (tL, aL, ga, n);
+        juce::FloatVectorOperations::multiply (tR, aR, ga, n);
+        fifoA.push (tL, tR, n);
+        if (bAudible)
+        {
+            juce::FloatVectorOperations::multiply (tL, bL, gb, n);
+            juce::FloatVectorOperations::multiply (tR, bR, gb, n);
+            fifoB.push (tL, tR, n);
+        }
+    }
+
+    // ---- output: A/B crossfade with match + fader gains ----
+    gainA.setTargetValue ((float) dbToGain (pLevelA->load() + matchGainA.load()));
+    gainB.setTargetValue ((float) dbToGain (pLevelB->load() + trackMatchDb));
+    bMix.setTargetValue (monB ? 1.0f : 0.0f);
+    for (int i = 0; i < n; ++i)
+    {
+        const float m = bMix.getNextValue();
+        const float ga = gainA.getNextValue() * (1.0f - m), gb = gainB.getNextValue() * m;
+        L[i] = aL[i] * ga + bL[i] * gb;
+        if (R != L) R[i] = aR[i] * ga + bR[i] * gb;
+    }
+
+    // ---- listening filter ----
+    if (R != L)
+        filter.process (L, R, n, pFilterFreq->load(), pFilterWidth->load(), pFilterSlope->load() > 0.5f ? 48 : 36, pFilterOn->load() > 0.5f);
+
+    const float pl = buffer.getMagnitude (0, 0, n);
+    const float pr = buffer.getNumChannels() > 1 ? buffer.getMagnitude (1, 0, n) : pl;
+    outPeakL.store (std::max (outPeakL.load(), pl));
+    outPeakR.store (std::max (outPeakR.load(), pr));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+RefTrackPtr RefDeckProcessor::makeTrack (const juce::File& f)
+{
+    auto t = std::make_shared<RefTrack>();
+    t->file = f;
+    t->name = f.getFileNameWithoutExtension();
+    t->id = nextTrackId++;
+    return t;
+}
+
+void RefDeckProcessor::addFiles (const juce::Array<juce::File>& files)
+{
+    for (auto& f : files)
+    {
+        if (f.isDirectory()) { addFolder (f); continue; }
+        if (! f.existsAsFile() || formats.findFormatForFileExtension (f.getFileExtension()) == nullptr) continue;
+        auto t = makeTrack (f);
+        {
+            std::lock_guard<std::mutex> lk (trackLock);
+            tracks.push_back (t);
+        }
+        startLoad (t);
+    }
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::addFolder (const juce::File& folder)
+{
+    auto files = folder.findChildFiles (juce::File::findFiles, false, formats.getWildcardForAllFormats());
+    std::sort (files.begin(), files.end(), [] (const juce::File& a, const juce::File& b)
+               { return a.getFileName().compareNatural (b.getFileName()) < 0; });
+    addFiles (files);
+}
+
+void RefDeckProcessor::startLoad (RefTrackPtr t)
+{
+    double rate = currentRate.load();
+    if (rate <= 0) rate = 48000.0;
+    t->state.store (RefTrack::Loading);
+    loader.addJob ([this, t, rate] { loadTrack (t, rate); });
+}
+
+void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate)
+{
+    auto fail = [this, &t] { t->state.store (RefTrack::Failed); sendChangeMessage(); };
+
+    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (t->file));
+    if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0) { fail(); return; }
+
+    const auto srcLen = (int) std::min<juce::int64> (reader->lengthInSamples, (juce::int64) (kMaxSeconds * reader->sampleRate));
+    const int pad = 512;
+    juce::AudioBuffer<float> src (2, srcLen + pad);
+    src.clear();
+    if (! reader->read (&src, 0, srcLen, 0, true, true)) { fail(); return; }
+    if (reader->numChannels == 1) src.copyFrom (1, 0, src, 0, 0, srcLen);
+
+    auto out = std::make_unique<juce::AudioBuffer<float>>();
+    const double ratio = reader->sampleRate / rate;
+    if (std::abs (ratio - 1.0) < 1e-9)
+    {
+        out->setSize (2, srcLen);
+        for (int c = 0; c < 2; ++c) out->copyFrom (c, 0, src, c, 0, srcLen);
+    }
+    else
+    {
+        // the sinc interpolator delays its output by algorithmicLatency input samples: render extra and skip them
+        const int outLen = (int) std::floor ((double) srcLen / ratio);
+        const int skip = (int) std::lround (juce::WindowedSincInterpolator::getBaseLatency() / ratio);
+        out->setSize (2, outLen);
+        std::vector<float> tmp ((size_t) (outLen + skip));
+        for (int c = 0; c < 2; ++c)
+        {
+            juce::WindowedSincInterpolator interp;
+            interp.process (ratio, src.getReadPointer (c), tmp.data(), outLen + skip);
+            out->copyFrom (c, 0, tmp.data() + skip, outLen);
+        }
+    }
+
+    const int len = out->getNumSamples();
+    if (t->thumbMin.empty())
+    {
+        std::vector<float> mn ((size_t) kThumbPoints, 0.0f), mx ((size_t) kThumbPoints, 0.0f);
+        const float* l = out->getReadPointer (0);
+        const float* r = out->getReadPointer (1);
+        for (int p = 0; p < kThumbPoints; ++p)
+        {
+            const int s0 = (int) ((juce::int64) p * len / kThumbPoints), s1 = (int) ((juce::int64) (p + 1) * len / kThumbPoints);
+            float lo = 0, hi = 0;
+            for (int s = s0; s < s1; ++s) { const float v = 0.5f * (l[s] + r[s]); lo = std::min (lo, v); hi = std::max (hi, v); }
+            mn[(size_t) p] = lo; mx[(size_t) p] = hi;
+        }
+        t->thumbMin = std::move (mn);
+        t->thumbMax = std::move (mx);
+    }
+
+    const auto ld = analyseOffline (out->getReadPointer (0), out->getReadPointer (1), len, rate);
+    t->lufs.store (ld.integrated);
+    t->truePeak.store (ld.truePeak);
+    t->lengthSec.store (len / rate);
+    if (t->loopEndSec.load() <= 0.0) t->loopEndSec.store (len / rate);
+
+    std::unique_ptr<juce::AudioBuffer<float>> previous;
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        previous = std::move (t->audio);
+        t->audio = std::move (out);
+        t->rate = rate;
+        t->state.store (RefTrack::Ready);
+    }
+    previous.reset(); // freed outside the lock
+    sendChangeMessage();
+}
+
+std::vector<RefTrackPtr> RefDeckProcessor::getTracksSnapshot()
+{
+    std::lock_guard<std::mutex> lk (trackLock);
+    return tracks;
+}
+
+int RefDeckProcessor::getNumTracks()
+{
+    std::lock_guard<std::mutex> lk (trackLock);
+    return (int) tracks.size();
+}
+
+RefTrackPtr RefDeckProcessor::getTrack (int index)
+{
+    std::lock_guard<std::mutex> lk (trackLock);
+    return index >= 0 && index < (int) tracks.size() ? tracks[(size_t) index] : nullptr;
+}
+
+void RefDeckProcessor::removeTrack (int index)
+{
+    RefTrackPtr removed;
+    const int sel = getSelectedIndex();
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        if (index < 0 || index >= (int) tracks.size()) return;
+        removed = tracks[(size_t) index];
+        tracks.erase (tracks.begin() + index);
+    }
+    if (index < sel) selectTrack (sel - 1);
+    removed.reset();
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::removeAllTracks()
+{
+    std::vector<RefTrackPtr> old;
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        old.swap (tracks);
+    }
+    old.clear();
+    selectTrack (0);
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::moveTrack (int from, int to)
+{
+    const int sel = getSelectedIndex();
+    int newSel = sel;
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        const int n = (int) tracks.size();
+        if (from < 0 || from >= n) return;
+        to = juce::jlimit (0, n - 1, to);
+        if (from == to) return;
+        auto t = tracks[(size_t) from];
+        tracks.erase (tracks.begin() + from);
+        tracks.insert (tracks.begin() + to, t);
+        if (sel == from) newSel = to;
+        else if (from < sel && to >= sel) newSel = sel - 1;
+        else if (from > sel && to <= sel) newSel = sel + 1;
+    }
+    // the audio thread follows track ids, so the selected reference keeps playing through a reorder
+    if (newSel != sel) selectTrack (newSel);
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::sortTracks (bool byLoudness)
+{
+    const auto selTrack = getTrack (getSelectedIndex());
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        std::stable_sort (tracks.begin(), tracks.end(), [byLoudness] (const RefTrackPtr& a, const RefTrackPtr& b)
+        {
+            if (byLoudness) return a->lufs.load() > b->lufs.load();
+            return a->name.compareNatural (b->name) < 0;
+        });
+    }
+    if (selTrack != nullptr)
+    {
+        auto snap = getTracksSnapshot();
+        for (int i = 0; i < (int) snap.size(); ++i) if (snap[(size_t) i] == selTrack) selectTrack (i);
+    }
+    sendChangeMessage();
+}
+
+int RefDeckProcessor::getSelectedIndex() const { return (int) pRefSelect->load() - 1; }
+
+void RefDeckProcessor::selectTrack (int index)
+{
+    if (auto* p = apvts.getParameter (ParamIDs::refSelect))
+    {
+        const int v = juce::jlimit (1, 64, index + 1);
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (p->convertTo0to1 ((float) v));
+        p->endChangeGesture();
+    }
+    if (matchMode.load() == (int) MatchMode::AToB && std::abs (matchGainA.load()) > 0.001f)
+        applyMatch(); // A follows whichever reference is selected
+}
+
+void RefDeckProcessor::setMonitorB (bool b)
+{
+    if (auto* p = apvts.getParameter (ParamIDs::monitorB))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (b ? 1.0f : 0.0f);
+        p->endChangeGesture();
+    }
+}
+
+bool RefDeckProcessor::isMonitoringB() const { return pMonitorB->load() > 0.5f; }
+
+void RefDeckProcessor::requestSeek (double seconds)
+{
+    const double sr = currentRate.load() > 0 ? currentRate.load() : 48000.0;
+    seekRequest.store ((juce::int64) std::max (0.0, seconds * sr));
+}
+
+void RefDeckProcessor::setSyncStartHere() { syncStartSec.store (hostTimeSec.load()); }
+
+bool RefDeckProcessor::applyMatch()
+{
+    auto snap = getTracksSnapshot();
+    std::vector<float> ref;
+    for (auto& t : snap) ref.push_back (t->state.load() == RefTrack::Ready ? t->lufs.load() : -100.0f);
+    const auto r = computeMatch ((MatchMode) matchMode.load(), meterA.getIntegrated(), ref, getSelectedIndex(), targetLufs.load());
+    if (! r.ok) return false;
+    matchGainA.store (r.mixGainDb);
+    for (size_t i = 0; i < snap.size(); ++i) snap[i]->matchGainDb.store (r.refGainDb[i]);
+    sendChangeMessage();
+    return true;
+}
+
+void RefDeckProcessor::clearMatch()
+{
+    matchGainA.store (0.0f);
+    for (auto& t : getTracksSnapshot()) t->matchGainDb.store (0.0f);
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::editorClosing()
+{
+    if (revertToAOnClose.load()) setMonitorB (false);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+void RefDeckProcessor::getStateInformation (juce::MemoryBlock& dest)
+{
+    auto state = apvts.copyState();
+    juce::ValueTree tracksTree ("Tracks");
+    for (auto& t : getTracksSnapshot())
+    {
+        juce::ValueTree c ("Track");
+        c.setProperty ("path", t->file.getFullPathName(), nullptr);
+        c.setProperty ("cue", t->cueSec.load(), nullptr);
+        c.setProperty ("loopStart", t->loopStartSec.load(), nullptr);
+        c.setProperty ("loopEnd", t->loopEndSec.load(), nullptr);
+        c.setProperty ("loopOn", t->loopOn.load(), nullptr);
+        c.setProperty ("match", t->matchGainDb.load(), nullptr);
+        tracksTree.appendChild (c, nullptr);
+    }
+    juce::ValueTree settings ("Settings");
+    settings.setProperty ("matchMode", matchMode.load(), nullptr);
+    settings.setProperty ("targetLufs", targetLufs.load(), nullptr);
+    settings.setProperty ("syncStart", syncStartSec.load(), nullptr);
+    settings.setProperty ("nudgeMs", nudgeMs.load(), nullptr);
+    settings.setProperty ("revertToA", revertToAOnClose.load(), nullptr);
+    settings.setProperty ("matchA", matchGainA.load(), nullptr);
+    state.appendChild (tracksTree, nullptr);
+    state.appendChild (settings, nullptr);
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
+        && juce::MessageManager::getInstance()->isThisTheMessageThread())
+        state.appendChild (uiState.createCopy(), nullptr);
+
+    if (auto xml = state.createXml())
+        copyXmlToBinary (*xml, dest);
+}
+
+void RefDeckProcessor::setStateInformation (const void* data, int size)
+{
+    auto xml = getXmlFromBinary (data, size);
+    if (xml == nullptr) return;
+    auto state = juce::ValueTree::fromXml (*xml);
+    if (! state.isValid()) return;
+
+    auto tracksTree = state.getChildWithName ("Tracks").createCopy();
+    auto settings = state.getChildWithName ("Settings").createCopy();
+    auto ui = state.getChildWithName ("UI").createCopy();
+    for (auto name : { "Tracks", "Settings", "UI" })
+        state.removeChild (state.getChildWithName (name), nullptr);
+    apvts.replaceState (state);
+
+    if (settings.isValid())
+    {
+        matchMode.store (settings.getProperty ("matchMode", 0));
+        targetLufs.store (settings.getProperty ("targetLufs", -14.0f));
+        syncStartSec.store (settings.getProperty ("syncStart", 0.0));
+        nudgeMs.store (settings.getProperty ("nudgeMs", 0.0f));
+        revertToAOnClose.store (settings.getProperty ("revertToA", false));
+        matchGainA.store (settings.getProperty ("matchA", 0.0f));
+    }
+    if (ui.isValid()) uiState = ui;
+
+    std::vector<RefTrackPtr> fresh;
+    for (auto c : tracksTree)
+    {
+        juce::File f (c.getProperty ("path").toString());
+        auto t = makeTrack (f);
+        t->cueSec.store (c.getProperty ("cue", 0.0));
+        t->loopStartSec.store (c.getProperty ("loopStart", 0.0));
+        t->loopEndSec.store (c.getProperty ("loopEnd", 0.0));
+        t->loopOn.store (c.getProperty ("loopOn", false));
+        t->matchGainDb.store (c.getProperty ("match", 0.0f));
+        fresh.push_back (t);
+    }
+    std::vector<RefTrackPtr> old;
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        old.swap (tracks);
+        tracks = fresh;
+    }
+    old.clear();
+    for (auto& t : fresh)
+    {
+        if (t->file.existsAsFile()) startLoad (t);
+        else t->state.store (RefTrack::Failed);
+    }
+    sendChangeMessage();
+}
+
+juce::AudioProcessorEditor* RefDeckProcessor::createEditor() { return new RefDeckEditor (*this); }
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new RefDeckProcessor(); }

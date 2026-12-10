@@ -1,0 +1,86 @@
+#pragma once
+#include <JuceHeader.h>
+#include "PluginProcessor.h"
+#include "Analyser.h"
+#include "UI/Theme.h"
+#include "UI/AnalyserView.h"
+#include "UI/TrackList.h"
+#include "UI/WaveformView.h"
+#include "UI/Panels.h"
+
+class RefDeckEditor : public juce::AudioProcessorEditor,
+                      public juce::FileDragAndDropTarget,
+                      private juce::Timer,
+                      private juce::ChangeListener
+{
+public:
+    explicit RefDeckEditor (RefDeckProcessor&);
+    ~RefDeckEditor() override;
+
+    void paint (juce::Graphics&) override;
+    void paintOverChildren (juce::Graphics&) override;
+    void resized() override;
+
+    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
+    void fileDragEnter (const juce::StringArray&, int, int) override { dragHover = true; repaint(); }
+    void fileDragExit (const juce::StringArray&) override { dragHover = false; repaint(); }
+    void filesDropped (const juce::StringArray& files, int, int) override;
+
+    bool keyPressed (const juce::KeyPress&) override;
+
+private:
+    void timerCallback() override;
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
+
+    void setPage (Page p);
+    void updateModeControls();
+    void updateABButtons();
+    void showSettingsMenu();
+    void setUiSize (int sizeIndex);
+    void setCompact (bool c);
+    void saveUiState();
+    void loadUiState();
+    void doMatch();
+
+    RefDeckProcessor& proc;
+    RefDeckLookAndFeel lnf;
+    juce::TooltipWindow tooltips { this, 600 };
+    Analyser analyser;
+
+    // top bar
+    juce::TextButton aBtn { "A" }, bBtn { "B" };
+    juce::ComboBox modeBox;
+    juce::TextButton playBtn { "Play" }, syncHereBtn { "Sync here" }, prevBtn { "<" }, nextBtn { ">" };
+    juce::ComboBox matchModeBox;
+    juce::TextButton matchBtn { "Match loudness" }, clearMatchBtn { "Clear" }, resetMetersBtn { "Reset meters" };
+    juce::TextButton settingsBtn { "Settings" }, compactBtn { "Compact" };
+    juce::Label matchInfo;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> playAtt;
+
+    // analysis header
+    juce::OwnedArray<juce::TextButton> pageBtns;
+    juce::ComboBox styleBox, layoutBox, rangeBox, holdBox, weightBox;
+    juce::TextButton showABtn { "A" }, showBBtn { "B" };
+
+    // compact view
+    juce::ComboBox compactTrackBox;
+    juce::Label compactReadout;
+
+    AnalyserView analyserView { proc, analyser };
+    TrackList trackList { proc };
+    WaveformView waveform { proc };
+    MeterPanel meters { proc };
+    FilterBar filterBar { proc, analyserView };
+    juce::TextButton loopBtn { "Loop" }, cueZeroBtn { "Cue to start" };
+
+    Page page = Page::Spectrum;
+    int pageStyle[4] = { 0, 2, 1, 4 };   // style per frequency page (Plot, 1/3 oct, Octave, Multi-band)
+    int uiSize = 1;
+    bool compact = false, dragHover = false, loadingUi = false;
+    int lastNumTracks = -1, lastSelected = -2;
+    juce::String matchMessage;
+    juce::Rectangle<int> topBar, analysisHeader, bottomStrip;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RefDeckEditor)
+};

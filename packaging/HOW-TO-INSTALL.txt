@@ -1,0 +1,8 @@
+REFDECK - INSTALL
+
+Quit Ableton first (Cmd+Q). Then in Terminal (change the path if needed):
+
+  xattr -dr com.apple.quarantine ~/Downloads/"RefDeck" && ~/Downloads/"RefDeck"/Install.command
+
+Reopen Ableton: Plug-Ins > VST3 > dgussmann > RefDeck.
+Put it LAST on your Master track (after your limiter), so A is exactly what you're bouncing.
