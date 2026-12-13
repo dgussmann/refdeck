@@ -133,7 +133,14 @@ public:
 
     void resized() override {}
 
-    void mouseMove (const juce::MouseEvent& e) override { hover = e.position; repaint(); }
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        hover = e.position;
+        const bool edge = graphHasFrequencies() && filterEdgeAt (e.position) != 0;
+        setMouseCursor (edge ? (page == Page::StereoImage ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::LeftRightResizeCursor)
+                             : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
     void mouseExit (const juce::MouseEvent&) override { hover = { -1, -1 }; repaint(); }
 
     bool graphHasFrequencies() const
@@ -162,6 +169,17 @@ public:
             return;
         }
         if (! e.mods.isLeftButtonDown()) return;
+        // grab an edge of the band and drag it
+        if ((edgeDrag = filterEdgeAt (e.position)) != 0) { dragging = true; return; }
+        // Shift-click below / inside / above the band: hear below it, the band, or above it
+        if (e.mods.isShiftDown() && on->load() > 0.5f)
+        {
+            const auto fr = currentFilterRange (proc.apvts);
+            const double f = freqAt (e.position, r);
+            if (f < fr.lowHz)       { setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) fr.lowHz);  setParamPlain (proc.apvts, ParamIDs::filterType, 1.0f); }
+            else if (f > fr.highHz) { setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) fr.highHz); setParamPlain (proc.apvts, ParamIDs::filterType, 2.0f); }
+            return;
+        }
         dragging = true;
         if (on->load() < 0.5f && (int) proc.apvts.getRawParameterValue (ParamIDs::filterType)->load() == 0)
             setParamPlain (proc.apvts, ParamIDs::filterWidth, 2.0f);
@@ -175,13 +193,26 @@ public:
         if (! dragging) return;
         auto r = areaAt ({ juce::jlimit (0.0f, (float) getWidth() - 1, e.position.x), (float) getHeight() * 0.5f });
         if (r.isEmpty()) r = graphAreas().front().area;
+        if (edgeDrag != 0)
+        {
+            const double f = juce::jlimit (20.0, 20000.0, freqAt (e.position, r));
+            const int type = (int) proc.apvts.getRawParameterValue (ParamIDs::filterType)->load();
+            if (type != 0) { setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) f); return; }   // low/high-pass: the edge is the cutoff
+            const auto fr = currentFilterRange (proc.apvts);
+            double lo = edgeDrag == 1 ? f : fr.lowHz, hi = edgeDrag == 2 ? f : fr.highHz;
+            if (hi < lo * 2.0) { if (edgeDrag == 1) lo = hi / 2.0; else hi = lo * 2.0; }   // at least an octave
+            setParamPlain (proc.apvts, ParamIDs::filterWidth, (float) juce::jlimit (1.0, 10.0, std::log2 (hi / lo)));
+            setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) juce::jlimit (20.0, 20000.0, std::sqrt (lo * hi)));
+            return;
+        }
         setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) freqAt (e.position, r));
     }
 
     void mouseUp (const juce::MouseEvent&) override
     {
-        if (dragging && ! filterLatch) setParamPlain (proc.apvts, ParamIDs::filterOn, 0.0f);
+        if (dragging && ! filterLatch && edgeDrag == 0) setParamPlain (proc.apvts, ParamIDs::filterOn, 0.0f);
         dragging = false;
+        edgeDrag = 0;
     }
 
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
@@ -222,6 +253,23 @@ private:
     }
 
     bool isMonitored (int s) const { return (s == 1) == proc.isMonitoringB(); }
+
+    int edgeDrag = 0;   // 1 = low edge, 2 = high edge of the listening filter
+
+    // which edge of the (switched-on) listening filter is under the mouse: 0 none, 1 low, 2 high
+    int filterEdgeAt (juce::Point<float> p) const
+    {
+        if (proc.apvts.getRawParameterValue (ParamIDs::filterOn)->load() < 0.5f) return 0;
+        auto r = areaAt (p);
+        if (r.isEmpty()) return 0;
+        const auto e = currentFilterRange (proc.apvts);
+        const bool vertical = page == Page::StereoImage;
+        auto pos = [&] (double f) { return vertical ? yForFreq (f, r) : xForFreq (f, r); };
+        const float c = vertical ? p.y : p.x;
+        if (e.lowHz > axisLo() && e.lowHz < axisHi() && std::abs (c - pos (e.lowHz)) < 6.0f) return 1;
+        if (e.highHz > axisLo() && e.highHz < axisHi() && std::abs (c - pos (e.highHz)) < 6.0f) return 2;
+        return 0;
+    }
 
     struct GraphArea { juce::Rectangle<float> area; std::vector<int> streams; };
 

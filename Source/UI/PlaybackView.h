@@ -98,7 +98,9 @@ public:
         loopBtn.setClickingTogglesState (true);
         loopBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.6f));
         loopBtn.setTooltip ("Loop the region drawn with Shift-drag on the waveform");
-        loopBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) t->loopOn.store (loopBtn.getToggleState()); };
+        loopBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) loopOnOrCreate (proc, *t, loopBtn.getToggleState()); wave.repaint(); };
+        loopTools.onChange = [this] { wave.repaint(); };
+        addAndMakeVisible (loopTools);
         cueBtns.onChange = [this] { wave.repaint(); };
         addAndMakeVisible (cueBtns);
         gainSlider.setSliderStyle (juce::Slider::LinearBar);
@@ -129,7 +131,12 @@ public:
         setBtn.setTooltip ("Set the sync start to Ableton's current position");
         setBtn.onClick = [this] { proc.setSyncStartHere(); refreshFields (true); };
         resetBtn.setTooltip ("Sync start back to 1.1.1 (bar 1)");
-        resetBtn.onClick = [this] { proc.syncStartSec.store (0.0); refreshFields (true); };
+        resetBtn.onClick = [this] { proc.setSyncStart (0.0); refreshFields (true); };
+        globalBtn.setClickingTogglesState (true);
+        globalBtn.setColour (juce::TextButton::buttonOnColourId, Theme::streamB.withAlpha (0.6f));
+        globalBtn.setTooltip ("On: this track uses the Global sync start shared by every Global track. Off: it has its own start (handy when arrangements differ)");
+        globalBtn.onClick = [this] { proc.setUseGlobalSync (globalBtn.getToggleState()); refreshFields (true); };
+        addAndMakeVisible (globalBtn);
         addAndMakeVisible (setBtn);
         addAndMakeVisible (resetBtn);
 
@@ -269,7 +276,7 @@ public:
         for (int i = 0; i < offsetFields.size(); ++i)
             g.drawText (fieldNames[i], offsetFields[i]->getBounds().translated (0, offsetFields[i]->getHeight() - 2).withHeight (12), juce::Justification::centred);
         g.drawText ("at " + juce::String (proc.getHostBpm(), 1) + " BPM, " + juce::String (proc.getTimeSigNum()) + "/" + juce::String (proc.getTimeSigDen())
-                        + "  =  " + Theme::formatTime (proc.syncStartSec.load()),
+                        + "  =  " + Theme::formatTime (proc.getSyncStart()),
                     tempoArea, juce::Justification::centredLeft);
     }
 
@@ -305,6 +312,7 @@ public:
         r.removeFromTop (6);
         auto wbtns = r.removeFromRight (96);
         loopBtn.setBounds (wbtns.removeFromTop (34).reduced (4, 2));
+        loopTools.setBounds (wbtns.removeFromTop (50).reduced (3, 1));
         cueZeroBtn.setBounds (wbtns.removeFromTop (34).reduced (4, 2));
         wbtns.removeFromTop (6);
         gainLabel = wbtns.removeFromTop (14);
@@ -323,6 +331,7 @@ public:
         row.removeFromLeft (8);
         setBtn.setBounds (row.removeFromLeft (56).reduced (2, 0));
         resetBtn.setBounds (row.removeFromLeft (64).reduced (2, 0));
+        globalBtn.setBounds (row.removeFromLeft (68).reduced (2, 0));
         tempoArea = row.reduced (10, 0);
         controls.removeFromTop (18); // field captions
         row = controls.removeFromTop (30);
@@ -494,7 +503,7 @@ private:
         b.beat = juce::jmax (1, offsetFields[1]->getText().getIntValue());
         b.sixteenth = juce::jmax (1, offsetFields[2]->getText().getIntValue());
         b.ms = juce::jmax (0.0, offsetFields[3]->getText().getDoubleValue());
-        proc.syncStartSec.store (refdeck::barsBeatsToSeconds (b, proc.getHostBpm(), proc.getTimeSigNum(), proc.getTimeSigDen()));
+        proc.setSyncStart (refdeck::barsBeatsToSeconds (b, proc.getHostBpm(), proc.getTimeSigNum(), proc.getTimeSigDen()));
         refreshFields (true);
     }
 
@@ -507,7 +516,8 @@ private:
         };
         if (! force && anyEditing()) return;
 
-        const auto b = refdeck::secondsToBarsBeats (proc.syncStartSec.load(), proc.getHostBpm(), proc.getTimeSigNum(), proc.getTimeSigDen());
+        const auto b = refdeck::secondsToBarsBeats (proc.getSyncStart(), proc.getHostBpm(), proc.getTimeSigNum(), proc.getTimeSigDen());
+        if (auto t = proc.getTrack (proc.getSelectedIndex())) globalBtn.setToggleState (t->useGlobalSync.load(), juce::dontSendNotification);
         const juce::String vals[] = { juce::String (b.bar), juce::String (b.beat), juce::String (b.sixteenth), juce::String (juce::roundToInt (b.ms)) };
         for (int i = 0; i < 4; ++i) offsetFields[i]->setText (vals[i], juce::dontSendNotification);
 
@@ -570,11 +580,12 @@ private:
     juce::OwnedArray<juce::TextButton> monitorBtns, typeBtns, bandBtns;
     juce::TextButton swapBtn { "Swap" }, loopBtn { "Loop" }, cueZeroBtn { "Cue to start" }, matchOnBtn { "Match all references: ON" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchOnAtt;
-    juce::TextButton setBtn { "Set" }, resetBtn { "Reset" }, spotBtn { "Spot" };
+    juce::TextButton setBtn { "Set" }, resetBtn { "Reset" }, spotBtn { "Spot" }, globalBtn { "Global" };
     juce::OwnedArray<juce::Label> offsetFields;
     juce::TextButton sipBtn { "L / R in place" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> sipAtt;
     CueButtons cueBtns { proc };
+    LoopTools loopTools { proc };
     juce::Slider gainSlider;
     juce::Rectangle<int> gainLabel, cuesLabel;
     juce::Label lowField, highField;

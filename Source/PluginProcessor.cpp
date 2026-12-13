@@ -37,6 +37,7 @@ RefDeckProcessor::RefDeckProcessor()
     for (auto id : { ParamIDs::playMode, ParamIDs::refSelect, ParamIDs::matchSelectedTrig, ParamIDs::matchAllTrig,
                      ParamIDs::cueSelect, ParamIDs::trackGain, ParamIDs::filterPreset })
         apvts.addParameterListener (id, this);
+    applyUserDefaults();  // your saved defaults; a recalled session overrides them in setStateInformation
     startTimer (700); // a new instance with no session state may load the default reference set
 
     meterA.prepare (48000.0);
@@ -154,7 +155,8 @@ void RefDeckProcessor::renderReference (RefTrack* t, float* L, float* R, int n, 
     if (mode == PlayMode::Sync)
     {
         if (! hostTimeValid) return;
-        pos = hostSamples - (juce::int64) std::llround ((syncStartSec.load() - t->cueSec.load()) * sr)
+        const double start = t->useGlobalSync.load() ? syncStartSec.load() : t->syncStartSec.load();
+        pos = hostSamples - (juce::int64) std::llround ((start - t->cueSec.load()) * sr)
               + (juce::int64) std::llround (nudgeMs.load() * 0.001 * sr);
     }
     else
@@ -610,7 +612,31 @@ void RefDeckProcessor::requestSeek (double seconds)
     seekRequest.store ((juce::int64) std::max (0.0, seconds * sr));
 }
 
-void RefDeckProcessor::setSyncStartHere() { syncStartSec.store (hostTimeSec.load()); }
+void RefDeckProcessor::setSyncStartHere() { setSyncStart (hostTimeSec.load()); }
+
+// The selected track's Sync start: the shared Global offset, or its own
+double RefDeckProcessor::getSyncStart()
+{
+    auto t = getTrack (getSelectedIndex());
+    return (t == nullptr || t->useGlobalSync.load()) ? syncStartSec.load() : t->syncStartSec.load();
+}
+
+void RefDeckProcessor::setSyncStart (double sec)
+{
+    sec = std::max (0.0, sec);
+    auto t = getTrack (getSelectedIndex());
+    if (t == nullptr || t->useGlobalSync.load()) syncStartSec.store (sec);
+    else t->syncStartSec.store (sec);
+}
+
+void RefDeckProcessor::setUseGlobalSync (bool global)
+{
+    if (auto t = getTrack (getSelectedIndex()))
+    {
+        if (! global && t->useGlobalSync.load()) t->syncStartSec.store (t->syncStartSec.load() > 0.0 ? t->syncStartSec.load() : syncStartSec.load());
+        t->useGlobalSync.store (global);
+    }
+}
 
 bool RefDeckProcessor::applyMatch() { return applyMatch (isMatchAll()); }
 
@@ -722,6 +748,8 @@ juce::ValueTree RefDeckProcessor::tracksToTree (const juce::File& relativeTo)
         c.setProperty ("loopOn", t->loopOn.load(), nullptr);
         c.setProperty ("match", t->matchGainDb.load(), nullptr);
         c.setProperty ("mode", t->playMode.load(), nullptr);
+        c.setProperty ("globalSync", t->useGlobalSync.load(), nullptr);
+        c.setProperty ("syncStart", t->syncStartSec.load(), nullptr);
         tracksTree.appendChild (c, nullptr);
     }
     return tracksTree;
@@ -752,6 +780,8 @@ void RefDeckProcessor::loadTracksFromTree (const juce::ValueTree& tracksTree, co
         t->loopOn.store (c.getProperty ("loopOn", false));
         t->matchGainDb.store (c.getProperty ("match", 0.0f));
         t->playMode.store (juce::jlimit (0, 3, (int) c.getProperty ("mode", (int) pPlayMode->load())));
+        t->useGlobalSync.store (c.getProperty ("globalSync", true));
+        t->syncStartSec.store (c.getProperty ("syncStart", 0.0));
         fresh.push_back (t);
     }
     std::vector<RefTrackPtr> old;
@@ -797,6 +827,75 @@ void RefDeckProcessor::setLoadDefaultSetInNewInstances (bool b)
     xml->setAttribute ("loadDefaultSet", b);
     appSettingsFile().getParentDirectory().createDirectory();
     xml->writeTo (appSettingsFile());
+}
+
+// ---- Defaults for new instances (stored in Settings.xml as a <Defaults> element) ---------------------------------
+static bool isTransientParam (const juce::String& id)
+{
+    // per-session / per-moment controls are never part of the defaults
+    return id == ParamIDs::monitorB || id == ParamIDs::refSelect || id == ParamIDs::manualPlay
+        || id == ParamIDs::matchSelectedTrig || id == ParamIDs::matchAllTrig || id == ParamIDs::cueSelect
+        || id == ParamIDs::trackGain || id == ParamIDs::filterOn || id == ParamIDs::filterPreset;
+}
+
+void RefDeckProcessor::saveUserDefaults()
+{
+    std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (appSettingsFile()));
+    if (xml == nullptr) xml = std::make_unique<juce::XmlElement> ("RefDeckSettings");
+    xml->deleteAllChildElementsWithTagName ("Defaults");
+    auto* d = xml->createNewChildElement ("Defaults");
+    auto* params = d->createNewChildElement ("Params");
+    for (auto* p : getParameters())
+        if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
+            if (! isTransientParam (rp->getParameterID()))
+                params->setAttribute (rp->getParameterID(), rp->convertFrom0to1 (rp->getValue()));
+    auto* s = d->createNewChildElement ("Settings");
+    s->setAttribute ("matchMode", matchMode.load());
+    s->setAttribute ("targetLufs", targetLufs.load());
+    s->setAttribute ("nudgeMs", nudgeMs.load());
+    s->setAttribute ("revertToA", revertToAOnClose.load());
+    s->setAttribute ("resetOnTrack", resetAnalysisOnTrackChange.load());
+    if (auto ui = uiState.createXml()) d->addChildElement (ui.release());
+    appSettingsFile().getParentDirectory().createDirectory();
+    xml->writeTo (appSettingsFile());
+}
+
+void RefDeckProcessor::clearUserDefaults()
+{
+    if (auto xml = juce::XmlDocument::parse (appSettingsFile()))
+    {
+        xml->deleteAllChildElementsWithTagName ("Defaults");
+        xml->writeTo (appSettingsFile());
+    }
+}
+
+bool RefDeckProcessor::hasUserDefaults()
+{
+    if (auto xml = juce::XmlDocument::parse (appSettingsFile())) return xml->getChildByName ("Defaults") != nullptr;
+    return false;
+}
+
+void RefDeckProcessor::applyUserDefaults()
+{
+    auto xml = juce::XmlDocument::parse (appSettingsFile());
+    if (xml == nullptr) return;
+    auto* d = xml->getChildByName ("Defaults");
+    if (d == nullptr) return;
+    if (auto* params = d->getChildByName ("Params"))
+        for (auto* p : getParameters())
+            if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
+                if (! isTransientParam (rp->getParameterID()) && params->hasAttribute (rp->getParameterID()))
+                    rp->setValueNotifyingHost (rp->convertTo0to1 ((float) params->getDoubleAttribute (rp->getParameterID())));
+    if (auto* s = d->getChildByName ("Settings"))
+    {
+        matchMode.store (s->getIntAttribute ("matchMode", matchMode.load()));
+        targetLufs.store ((float) s->getDoubleAttribute ("targetLufs", targetLufs.load()));
+        nudgeMs.store ((float) s->getDoubleAttribute ("nudgeMs", nudgeMs.load()));
+        revertToAOnClose.store (s->getBoolAttribute ("revertToA", revertToAOnClose.load()));
+        resetAnalysisOnTrackChange.store (s->getBoolAttribute ("resetOnTrack", resetAnalysisOnTrackChange.load()));
+    }
+    if (auto* ui = d->getChildByName ("UI"))
+        uiState = juce::ValueTree::fromXml (*ui);
 }
 
 bool RefDeckProcessor::saveSet (const juce::File& f)
@@ -940,6 +1039,8 @@ void RefDeckProcessor::replaceTrackFile (int index, const juce::File& f, bool ke
         t->loopEndSec.store (old->loopEndSec.load());
         t->matchGainDb.store (old->matchGainDb.load());
         t->playMode.store (old->playMode.load());
+        t->useGlobalSync.store (old->useGlobalSync.load());
+        t->syncStartSec.store (old->syncStartSec.load());
     }
     {
         std::lock_guard<std::mutex> lk (trackLock);

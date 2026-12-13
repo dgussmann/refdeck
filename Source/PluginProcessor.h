@@ -127,6 +127,9 @@ public:
     // ---- transport helpers ----
     void requestSeek (double seconds);      // jump the current reference (Latch/Cue/Manual)
     void setSyncStartHere();                // Sync: reference cue lines up with the current DAW position
+    double getSyncStart();                  // the selected track's Sync start (Global or its own)
+    void setSyncStart (double seconds);
+    void setUseGlobalSync (bool global);
     double getHostTimeSec() const { return hostTimeSec.load(); }
     bool isHostPlaying() const { return hostPlaying.load(); }
     double getSampleRateSafe() const { return currentRate.load(); }
@@ -156,6 +159,10 @@ public:
     static juce::File setsFolder();
     static juce::File defaultSetFile() { return setsFolder().getChildFile ("Default.refdeckset"); }
     static juce::File appSettingsFile();
+    void saveUserDefaults();          // current settings become the defaults for new instances
+    void applyUserDefaults();
+    static void clearUserDefaults();  // back to factory defaults
+    static bool hasUserDefaults();
     static bool loadDefaultSetInNewInstances();
     static void setLoadDefaultSetInNewInstances (bool b);
     juce::String currentSetName;            // message thread

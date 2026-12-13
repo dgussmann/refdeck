@@ -56,6 +56,35 @@ struct RefTrack
     std::atomic<float> matchGainDb { 0.0f };   // the track's gain: set by Match, or by hand (+-24 dB)
     std::atomic<int> playMode { 0 };            // this track's playback mode (PlayMode)
 
+    // Sync mode start offset: either this track's own, or the shared Global offset
+    std::atomic<bool> useGlobalSync { true };
+    std::atomic<double> syncStartSec { 0.0 };
+
+    // ---- loop tools ----
+    bool hasLoopRegion() const
+    {
+        const double s = loopStartSec.load(), e = loopEndSec.load(), len = lengthSec.load();
+        return e - s > 0.25 && ! (s <= 0.001 && e >= len - 0.001);
+    }
+    void setLoop (double s, double e)
+    {
+        const double len = lengthSec.load();
+        if (e < s) std::swap (s, e);
+        s = std::clamp (s, 0.0, len); e = std::clamp (e, 0.0, len);
+        loopStartSec.store (s); loopEndSec.store (e);
+    }
+    void loopHalve()  { const double s = loopStartSec.load(), l = loopEndSec.load() - s; if (l > 0.5) setLoop (s, s + l * 0.5); }
+    void loopDouble() { const double s = loopStartSec.load(), l = loopEndSec.load() - s; setLoop (s, std::min (lengthSec.load(), s + l * 2.0)); }
+    // move the loop by its own length (dir = +1 forward, -1 back), keeping its size
+    void loopStep (int dir)
+    {
+        const double s = loopStartSec.load(), e = loopEndSec.load(), l = e - s, len = lengthSec.load();
+        if (l <= 0.0) return;
+        const double ns = std::clamp (s + dir * l, 0.0, std::max (0.0, len - l));
+        setLoop (ns, ns + l);
+    }
+    void loopReset() { loopOn.store (false); setLoop (0.0, lengthSec.load()); }
+
     // Analysis results (offline, whole file)
     std::atomic<float> lufs { -100.0f }, truePeak { -100.0f }, range { -1.0f };
 

@@ -2,6 +2,62 @@
 #include "Theme.h"
 #include "../PluginProcessor.h"
 
+// Turn the loop on; with no loop drawn yet, start a 4-bar loop (at Ableton's tempo) at the playhead
+inline void loopOnOrCreate (RefDeckProcessor& proc, RefTrack& t, bool on)
+{
+    if (on && ! t.hasLoopRegion())
+    {
+        const double rate = proc.getSampleRateSafe() > 0 ? proc.getSampleRateSafe() : 48000.0;
+        const double bpm = proc.getHostBpm() > 1 ? proc.getHostBpm() : 120.0;
+        const double barSec = 60.0 / bpm * 4.0 / std::max (1, proc.getTimeSigDen()) * std::max (1, proc.getTimeSigNum());
+        const double start = juce::jlimit (0.0, t.lengthSec.load(), (double) t.playPos.load() / rate);
+        t.setLoop (start, start + 4.0 * barSec);
+    }
+    t.loopOn.store (on);
+}
+
+// Loop tools: halve, double, step back / forward by the loop's own length
+class LoopTools : public juce::Component
+{
+public:
+    explicit LoopTools (RefDeckProcessor& p) : proc (p)
+    {
+        const char* labels[] = { "1/2", "x2", "<<", ">>" };
+        const char* tips[] = { "Halve the loop", "Double the loop", "Move the loop back by its length", "Move the loop forward by its length" };
+        for (int i = 0; i < 4; ++i)
+        {
+            auto* b = btns.add (new juce::TextButton (labels[i]));
+            b->setTooltip (tips[i]);
+            b->onClick = [this, i]
+            {
+                auto t = proc.getTrack (proc.getSelectedIndex());
+                if (t == nullptr) return;
+                if (! t->hasLoopRegion()) loopOnOrCreate (proc, *t, true);
+                if (i == 0) t->loopHalve();
+                if (i == 1) t->loopDouble();
+                if (i == 2) t->loopStep (-1);
+                if (i == 3) t->loopStep (1);
+                if (t->loopOn.load()) proc.requestSeek (t->loopStartSec.load());
+                if (onChange) onChange();
+            };
+            addAndMakeVisible (b);
+        }
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        auto top = r.removeFromTop (r.getHeight() / 2);
+        btns[0]->setBounds (top.removeFromLeft (top.getWidth() / 2).reduced (1));
+        btns[1]->setBounds (top.reduced (1));
+        btns[2]->setBounds (r.removeFromLeft (r.getWidth() / 2).reduced (1));
+        btns[3]->setBounds (r.reduced (1));
+    }
+    std::function<void()> onChange;
+private:
+    RefDeckProcessor& proc;
+    juce::OwnedArray<juce::TextButton> btns;
+};
+
 // Four cue buttons for the selected reference.
 //   click an empty cue: set it at the playhead.  click a set cue: make it active and jump there.
 //   right-click: set to playhead / delete.
@@ -128,6 +184,9 @@ public:
             g.setColour (Theme::loop.withAlpha (0.8f));
             g.drawVerticalLine ((int) x0, inner.getY(), inner.getBottom());
             g.drawVerticalLine ((int) x1, inner.getY(), inner.getBottom());
+            // the loop bar: drag it to move the loop, drag an edge to resize
+            g.setColour (Theme::loop.withAlpha (t->loopOn.load() ? 0.85f : 0.4f));
+            g.fillRect (juce::Rectangle<float>::leftTopRightBottom (std::max (x0, inner.getX()), inner.getBottom() - 7.0f, std::min (x1, inner.getRight()), inner.getBottom()));
         }
 
         // waveform
@@ -208,8 +267,21 @@ public:
         const int near = cueNear (*t, e.position.x);
         if (e.mods.isPopupMenu())
         {
-            if (near > 0) { t->deleteCue (near); if (onChange) onChange(); }
+            if (near > 0) { t->deleteCue (near); if (onChange) onChange(); return; }
+            showLoopMenu (t, tm);
             return;
+        }
+        // loop edges and the loop bar (bottom strip of the loop region)
+        if (t->loopOn.load() || t->hasLoopRegion())
+        {
+            auto inner = getLocalBounds().toFloat().reduced (2, 4);
+            const float x0 = xForTime (t->loopStartSec.load(), inner), x1 = xForTime (t->loopEndSec.load(), inner);
+            if (t->hasLoopRegion() && std::abs (e.position.x - x0) < 5.0f) { loopDrag = 1; return; }
+            if (t->hasLoopRegion() && std::abs (e.position.x - x1) < 5.0f) { loopDrag = 2; return; }
+            if (e.position.y > inner.getBottom() - 10.0f && e.position.x > x0 && e.position.x < x1)
+            {
+                loopDrag = 3; loopGrabOffset = tm - t->loopStartSec.load(); return;
+            }
         }
         if (e.mods.isShiftDown()) { shiftDragging = true; dragAnchor = tm; t->loopStartSec.store (tm); t->loopEndSec.store (tm); return; }
         if (e.mods.isAltDown()) { proc.requestSeek (tm); return; }
@@ -223,6 +295,22 @@ public:
     void mouseDrag (const juce::MouseEvent& e) override
     {
         if (draggingOverview) { if (auto t = proc.getTrack (proc.getSelectedIndex())) panOverview (e.position.x, *t); return; }
+        if (loopDrag > 0)
+        {
+            if (auto t = proc.getTrack (proc.getSelectedIndex()))
+            {
+                const double tm = timeForX (e.position.x), s0 = t->loopStartSec.load(), e0 = t->loopEndSec.load();
+                if (loopDrag == 1) t->setLoop (std::min (tm, e0 - 0.25), e0);
+                if (loopDrag == 2) t->setLoop (s0, std::max (tm, s0 + 0.25));
+                if (loopDrag == 3)
+                {
+                    const double l = e0 - s0, ns = juce::jlimit (0.0, std::max (0.0, t->lengthSec.load() - l), tm - loopGrabOffset);
+                    t->setLoop (ns, ns + l);
+                }
+                repaint();
+            }
+            return;
+        }
         if (draggingCue >= 0 && e.getDistanceFromDragStart() > 2)
         {
             if (auto t = proc.getTrack (proc.getSelectedIndex())) { t->setCue (draggingCue, timeForX (e.position.x)); repaint(); }
@@ -240,6 +328,7 @@ public:
     void mouseUp (const juce::MouseEvent& e) override
     {
         if (draggingOverview) { draggingOverview = false; return; }
+        if (loopDrag > 0) { loopDrag = 0; if (onChange) onChange(); return; }
         if (draggingCue >= 0)
         {
             if (e.getDistanceFromDragStart() > 2)
@@ -312,6 +401,38 @@ private:
     int draggingCue = -1;
     double viewStart = 0, viewLen = 1e9;
     bool shiftDragging = false, draggingOverview = false;
+    int loopDrag = 0;              // 1 = start edge, 2 = end edge, 3 = whole loop
+    double loopGrabOffset = 0.0;
+
+    void showLoopMenu (RefTrackPtr t, double tm)
+    {
+        juce::PopupMenu m;
+        const bool has = t->hasLoopRegion();
+        m.addItem (1, "Start a 4-bar loop here");
+        m.addItem (2, t->loopOn.load() ? "Loop off" : "Loop on", has);
+        m.addSeparator();
+        m.addItem (3, "Halve the loop", has);
+        m.addItem (4, "Double the loop", has);
+        m.addItem (5, "Move the loop back by its length", has);
+        m.addItem (6, "Move the loop forward by its length", has);
+        m.addItem (7, "Move the loop start to the end (next section)", has);
+        m.addSeparator();
+        m.addItem (8, "Reset the loop (full length, off)", has);
+        m.showMenuAsync (juce::PopupMenu::Options(), [this, t, tm] (int r)
+        {
+            if (r == 1) { t->loopOn.store (false); t->setLoop (tm, tm); proc.requestSeek (tm);
+                          const double rate = proc.getSampleRateSafe() > 0 ? proc.getSampleRateSafe() : 48000.0;
+                          t->playPos.store ((juce::int64) (tm * rate)); loopOnOrCreate (proc, *t, true); }
+            if (r == 2) t->loopOn.store (! t->loopOn.load());
+            if (r == 3) t->loopHalve();
+            if (r == 4) t->loopDouble();
+            if (r == 5) t->loopStep (-1);
+            if (r == 6 || r == 7) t->loopStep (1);
+            if (r == 8) t->loopReset();
+            if (onChange) onChange();
+            repaint();
+        });
+    }
     juce::Rectangle<float> overviewArea;
 
     void panOverview (float x, const RefTrack& t)

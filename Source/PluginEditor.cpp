@@ -247,8 +247,9 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     matchInfo.toFront (false);
     loopBtn.setClickingTogglesState (true);
     loopBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.6f));
-    loopBtn.setTooltip ("Loop the region you drew with Shift-drag on the waveform");
-    loopBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) t->loopOn.store (loopBtn.getToggleState()); };
+    loopBtn.setTooltip ("Loop on/off. With no loop yet, starts a 4-bar loop at the playhead. Shift-drag on the waveform draws one; "
+                        "drag its green bar to move it, its edges to resize; right-click the waveform for loop tools");
+    loopBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) loopOnOrCreate (proc, *t, loopBtn.getToggleState()); waveform.repaint(); };
     cueBtns.onChange = [this] { waveform.repaint(); };
     for (auto* f : { &compactFaderA, &compactFaderB })
     {
@@ -666,7 +667,7 @@ void RefDeckEditor::showSettingsMenu()
     m.addSeparator();
     m.addSectionHeader ("Sync mode");
     m.addItem (2, "Set sync start to Ableton's current position (" + Theme::formatTime (proc.getHostTimeSec()) + ")");
-    m.addItem (3, "Reset sync start to 0:00 (currently " + Theme::formatTime (proc.syncStartSec.load()) + ")");
+    m.addItem (3, "Reset sync start to 0:00 (currently " + Theme::formatTime (proc.getSyncStart()) + ")");
     juce::PopupMenu nudge;
     for (int i = 0; i < (int) std::size (kNudges); ++i)
         nudge.addItem (200 + i, (kNudges[i] > 0 ? "+" : "") + juce::String (juce::roundToInt (kNudges[i])) + " ms", true, std::abs (proc.nudgeMs.load() - kNudges[i]) < 0.01f);
@@ -678,6 +679,11 @@ void RefDeckEditor::showSettingsMenu()
     m.addSubMenu ("Window size", sizes);
     showAnalysisSettings (m);
     m.addSeparator();
+    juce::PopupMenu defs;
+    defs.addItem (500, "Save current settings as defaults for new instances");
+    defs.addItem (501, "Reset defaults to factory", RefDeckProcessor::hasUserDefaults());
+    m.addSubMenu (juce::String ("Defaults for new instances") + (RefDeckProcessor::hasUserDefaults() ? " (yours)" : " (factory)"), defs);
+    m.addSeparator();
     m.addItem (4, "RefDeck " + juce::String (JucePlugin_VersionString), false, false);
 
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&settingsBtn), [this] (int r)
@@ -686,7 +692,7 @@ void RefDeckEditor::showSettingsMenu()
         if (r == 5) proc.resetAnalysisOnTrackChange.store (! proc.resetAnalysisOnTrackChange.load());
         if (r == 150) customTarget();
         if (r == 2) proc.setSyncStartHere();
-        if (r == 3) proc.syncStartSec.store (0.0);
+        if (r == 3) proc.setSyncStart (0.0);
         if (r >= 100 && r < 100 + (int) std::size (kTargets))
         {
             proc.targetLufs.store (kTargets[r - 100].lufs);
@@ -698,6 +704,11 @@ void RefDeckEditor::showSettingsMenu()
         if (r >= 300 && r < 304) { if (compact) setCompact (false); setUiSize (r - 300); }
         if (r >= 400 && r <= 402) { analyser.setFftOrder (12 + (r - 400)); saveUiState(); }
         if (r == 410) editMultiBandEdges();
+        if (r == 500) { saveUiState(); proc.saveUserDefaults();
+                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "RefDeck",
+                            "New RefDeck instances will start with these settings: page, sync mode, match mode and target, filter slope/type/width, "
+                            "meter zoom, window size, analysis options and layouts. Sessions you already saved keep their own settings."); }
+        if (r == 501) RefDeckProcessor::clearUserDefaults();
     });
 }
 
