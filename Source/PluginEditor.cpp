@@ -24,6 +24,8 @@ namespace
     const double kZoomLo[] = { 20, 30, 50, 100, 200, 500, 1000 };
     const double kZoomHi[] = { 20000, 16000, 10000, 5000, 2000, 1000, 500 };
     const double kHistWindows[] = { 0, 10, 30, 60, 180, 600 };
+    const float kTops[] = { 0, 6, 12, 24, 36 };
+    const float kPsrTargets[] = { 5, 6, 7, 8, 10, 12, 14 };
     const float kNudges[] = { -50, -40, -30, -20, -10, -5, 0, 5, 10, 20, 30, 40, 50 };
 }
 
@@ -76,7 +78,11 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     addAndMakeVisible (matchOnBtn);
     clearMatchBtn.onClick = [this] { proc.clearMatch(); matchMessage.clear(); };
     resetMetersBtn.setTooltip ("Reset the loudness meters (integrated, true peak) and history");
-    resetMetersBtn.onClick = [this] { proc.meterA.requestReset(); proc.meterB.requestReset(); analyserView.resetHistory(); analyser.resetHistory(); };
+    resetMetersBtn.onClick = [this]
+    {
+        for (auto* m : { &proc.meterA, &proc.meterB, &proc.meterAF, &proc.meterBF }) m->requestReset();
+        analyserView.resetHistory(); analyser.resetHistory(); analyser.resetSpectrum();
+    };
     settingsBtn.onClick = [this] { showSettingsMenu(); };
     compactBtn.onClick = [this] { setCompact (! compact); };
     matchInfo.setFont (Theme::font (12.0f));
@@ -105,7 +111,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     imgRangeBox.addItemList ({ "100%", "75%", "50%", "36%", "25%" }, 1);
     imgRangeBox.setTooltip ("Range (horizontal zoom): a smaller range magnifies small left/right differences");
     imgRangeBox.onChange = [this] { analyserView.imageRange = kImgRanges[juce::jmax (0, imgRangeBox.getSelectedItemIndex())]; saveUiState(); };
-    envHoldBox.addItemList ({ "Hold 0.5 s", "Hold 1 s", "Hold 2 s", "Hold 5 s", "Hold 10 s" }, 1);
+    envHoldBox.addItemList ({ "Hold 0.5s", "Hold 1s", "Hold 2s", "Hold 5s", "Hold 10s" }, 1);
     envHoldBox.setTooltip ("How long the faint outer shape holds the widest recent spread");
     envHoldBox.onChange = [this] { analyser.setEnvelopeHoldSeconds (kEnvHolds[juce::jmax (0, envHoldBox.getSelectedItemIndex())]); saveUiState(); };
     auto shortHz = [] (double f) { return f >= 1000 ? juce::String (f / 1000.0, f >= 10000 || std::fmod (f, 1000.0) < 1 ? 0 : 1) + "k" : juce::String ((int) f); };
@@ -129,7 +135,12 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     corrViewBox.onChange = [this] { analyserView.corrHistory = corrViewBox.getSelectedItemIndex() == 1; setPage (page); saveUiState(); };
     histWindowBox.addItemList ({ "Fit all", "10 s", "30 s", "1 min", "3 min", "10 min" }, 1);
     histWindowBox.setTooltip ("History window. Fit all shows everything since the last reset (up to 10 minutes)");
-    histWindowBox.onChange = [this] { analyserView.historySeconds = kHistWindows[juce::jmax (0, histWindowBox.getSelectedItemIndex())]; saveUiState(); };
+    histWindowBox.onChange = [this]
+    {
+        const double w = kHistWindows[juce::jmax (0, histWindowBox.getSelectedItemIndex())];
+        analyserView.historySeconds = w; analyserView.psrHistSeconds = w; analyserView.loudHistSeconds = w;
+        saveUiState();
+    };
     corrRangeBtn.setClickingTogglesState (true);
     corrRangeBtn.setToggleState (true, juce::dontSendNotification);
     corrRangeBtn.setColour (juce::TextButton::buttonOnColourId, Theme::panelHi.brighter (0.35f));
@@ -148,12 +159,24 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     layoutBox.addItemList ({ "Single", "Dual", "Layered" }, 1);
     layoutBox.setTooltip ("Single: the stream you are hearing.  Dual: A and B side by side.  Layered: A over B");
     styleBox.setTooltip ("Graph style");
-    layoutBox.onChange = [this] { analyserView.layout = (Layout) layoutBox.getSelectedItemIndex(); saveUiState(); };
+    layoutBox.onChange = [this]
+    {
+        analyserView.layout = (Layout) layoutBox.getSelectedItemIndex();
+        if (! loadingUi) pageLayout[(int) page] = layoutBox.getSelectedItemIndex();
+        saveUiState();
+    };
     rangeBox.addItemList ({ "36 dB", "48 dB", "60 dB", "90 dB" }, 1);
     rangeBox.setTooltip ("Spectrum display range");
     rangeBox.onChange = [this] { const float r[] = { 36, 48, 60, 90 }; analyserView.rangeDb = r[juce::jmax (0, rangeBox.getSelectedItemIndex())]; saveUiState(); };
-    holdBox.addItemList ({ "0.1 s", "0.3 s", "0.6 s", "1 s", "2 s", "5 s" }, 1);
-    holdBox.onChange = [this] { const float h[] = { 0.1f, 0.3f, 0.6f, 1, 2, 5 }; analyser.setHoldSeconds (h[juce::jmax (0, holdBox.getSelectedItemIndex())]); saveUiState(); };
+    holdBox.addItemList ({ "Avg 0.1s", "Avg 0.3s", "Avg 0.6s", "Avg 1s", "Avg 2s", "Avg 5s", "Avg 10s", juce::String (juce::CharPointer_UTF8 ("Avg \xe2\x88\x9e")) }, 1);
+    holdBox.onChange = [this]
+    {
+        const float h[] = { 0.1f, 0.3f, 0.6f, 1, 2, 5, 10, 0 };   // 0 = Infinite (whole-song average on the spectrum)
+        const bool wasInfinite = analyser.isAverageInfinite();
+        analyser.setHoldSeconds (h[juce::jmax (0, holdBox.getSelectedItemIndex())]);
+        if (wasInfinite != analyser.isAverageInfinite()) analyser.resetSpectrum();
+        saveUiState();
+    };
     holdBox.setTooltip ("Meter hold / averaging time");
     weightBox.addItemList ({ "Tilt 0", "Tilt +3", "Tilt +4.5" }, 1);
     weightBox.setTooltip ("FFT weighting (tilt) for the Plot style; +3 dB/oct makes pink noise look flat");
@@ -167,8 +190,54 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     for (auto* c : std::initializer_list<juce::Component*> { &styleBox, &layoutBox, &rangeBox, &holdBox, &weightBox, &showABtn, &showBBtn })
         addAndMakeVisible (c);
 
+    // ---- spectrum lines, zoom menu, freeze / latch ----
+    topBox.addItemList ({ "0", "+6", "+12", "+24", "+36" }, 1);
+    topBox.onChange = [this] { analyserView.topDb = kTops[juce::jmax (0, topBox.getSelectedItemIndex())]; saveUiState(); };
+    linesBtn.setTooltip ("Spectrum lines: Peak (fast), Hold (held peaks) and Average (set the time, or Infinite for the whole song)");
+    linesBtn.onClick = [this] { showLinesMenu(); };
+    zoomBtn.setTooltip ("Zoom: frequency range, link it to the listening filter, and the spectrum's dB range");
+    zoomBtn.onClick = [this] { showZoomMenu(); };
+    for (auto* b : { &freezeBtn, &latchBtn, &postFilterBtn, &autoScaleBtn, &histIBtn, &histSBtn, &histMBtn })
+    {
+        b->setClickingTogglesState (true);
+        b->setColour (juce::TextButton::buttonOnColourId, Theme::panelHi.brighter (0.35f));
+    }
+    freezeBtn.setColour (juce::TextButton::buttonOnColourId, Theme::cue.withAlpha (0.6f));
+    freezeBtn.setTooltip ("Pause the graphs and histories (the audio keeps playing)");
+    latchBtn.setTooltip ("Latch to Ableton's transport: graphs and histories pause while Ableton is stopped");
+    freezeBtn.onClick = [this] { saveUiState(); };
+    latchBtn.onClick = [this] { saveUiState(); };
+    dynViewBox.addItemList ({ "PSR", "Per band" }, 1);
+    dynViewBox.setTooltip ("PSR: dynamics over time against a target.  Per band: peak-to-average per frequency band");
+    dynViewBox.onChange = [this] { analyserView.dynBands = dynViewBox.getSelectedItemIndex() == 1; setPage (page); saveUiState(); };
+    for (float t : kPsrTargets)
+        psrTargetBox.addItem ("Target " + juce::String (juce::roundToInt (t)), psrTargetBox.getNumItems() + 1);
+    psrTargetBox.setTooltip ("Dynamics target. 12-14 suits a mix-down, 7-8 a loud master that keeps its punch, 5-6 a dense club master");
+    psrTargetBox.onChange = [this] { analyserView.psrTarget = kPsrTargets[juce::jmax (0, psrTargetBox.getSelectedItemIndex())]; saveUiState(); };
+    postFilterBtn.setTooltip ("Measure the dynamics of just the listening filter's band (e.g. the bass)");
+    postFilterBtn.onClick = [this] { analyserView.postFilter = postFilterBtn.getToggleState(); proc.postFilterMeters.store (postFilterBtn.getToggleState());
+                                     analyserView.resetHistory(); saveUiState(); };
+    autoScaleBtn.setTooltip ("Fit the history graph's vertical scale to the measurements");
+    autoScaleBtn.onClick = [this] { analyserView.autoScale = autoScaleBtn.getToggleState(); saveUiState(); };
+    histIBtn.setTooltip ("Show integrated loudness in the history");
+    histSBtn.setTooltip ("Show short-term loudness in the history");
+    histMBtn.setTooltip ("Show momentary loudness in the history");
+    histIBtn.onClick = [this] { analyserView.histI = histIBtn.getToggleState(); saveUiState(); };
+    histSBtn.onClick = [this] { analyserView.histS = histSBtn.getToggleState(); saveUiState(); };
+    histMBtn.onClick = [this] { analyserView.histM = histMBtn.getToggleState(); saveUiState(); };
+    for (int i = 0; i < (int) std::size (kTargets); ++i) loudTargetBox.addItem ("Target " + juce::String (juce::roundToInt (kTargets[i].lufs)) + " LUFS", i + 1);
+    loudTargetBox.setTooltip ("Loudness target: meters and history turn red above it");
+    loudTargetBox.onChange = [this]
+    {
+        const int i = loudTargetBox.getSelectedItemIndex();
+        if (i >= 0) { proc.targetLufs.store (kTargets[i].lufs); updateMatchModeLabels(); }
+    };
+    for (auto* c : std::initializer_list<juce::Component*> { &linesBtn, &zoomBtn, &freezeBtn, &latchBtn, &dynViewBox, &psrTargetBox, &loudTargetBox,
+                                                              &postFilterBtn, &autoScaleBtn, &histIBtn, &histSBtn, &histMBtn })
+        addChildComponent (c);
+
     // ---- main panels ----
-    for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &trackList, &waveform, &meters, &filterBar, &loopBtn, &cueZeroBtn })
+    for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &trackList, &waveform, &meters, &filterBar, &loopBtn, &cueBtns })
         addAndMakeVisible (c);
     addChildComponent (playbackView);
     playbackView.onFilterHold = [this] { filterBar.setHold (true); };
@@ -177,7 +246,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     loopBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.6f));
     loopBtn.setTooltip ("Loop the region you drew with Shift-drag on the waveform");
     loopBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) t->loopOn.store (loopBtn.getToggleState()); };
-    cueZeroBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) { t->cueSec.store (0.0); proc.requestSeek (0.0); } };
+    cueBtns.onChange = [this] { waveform.repaint(); };
     waveform.onChange = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) loopBtn.setToggleState (t->loopOn.load(), juce::dontSendNotification); };
 
     // ---- compact ----
@@ -299,7 +368,7 @@ void RefDeckEditor::resized()
         auto b = bottomStrip;
         auto btns = b.removeFromRight (96);
         loopBtn.setBounds (btns.removeFromTop (btns.getHeight() / 2).reduced (4, 2));
-        cueZeroBtn.setBounds (btns.reduced (4, 2));
+        cueBtns.setBounds (btns.reduced (4, 4));
         waveform.setBounds (b);
     }
     r.removeFromBottom (6);
@@ -316,11 +385,15 @@ void RefDeckEditor::resized()
         showABtn.setBounds (row2.removeFromRight (34)); row2.removeFromRight (8);
         // lay out whichever option boxes this page shows, left to right
         juce::Array<juce::Component*> boxes;
-        for (auto* c : std::initializer_list<juce::Component*> { &corrViewBox, &styleBox, &layoutBox, &rangeBox, &imgRangeBox, &corrRangeBtn, &holdBox, &envHoldBox,
-                                                                 &zoomLoBox, &zoomHiBox, &histWindowBox, &weightBox })
+        for (auto* c : std::initializer_list<juce::Component*> { &corrViewBox, &dynViewBox, &histIBtn, &histSBtn, &histMBtn, &styleBox, &layoutBox, &linesBtn,
+                                                                 &imgRangeBox, &corrRangeBtn, &holdBox, &envHoldBox, &psrTargetBox, &loudTargetBox,
+                                                                 &postFilterBtn, &histWindowBox, &autoScaleBtn, &weightBox, &zoomBtn, &freezeBtn, &latchBtn })
             if (c->isVisible()) boxes.add (c);
-        const int w = boxes.isEmpty() ? 0 : juce::jmin (130, row2.getWidth() / boxes.size());
-        for (auto* c : boxes) c->setBounds (row2.removeFromLeft (w).reduced (1, 0));
+        // buttons get a little less room than drop-downs
+        float units = 0;
+        for (auto* c : boxes) units += dynamic_cast<juce::ComboBox*> (c) != nullptr ? 1.25f : 0.8f;
+        const float unit = units > 0 ? juce::jmin (100.0f, (float) row2.getWidth() / units) : 0.0f;
+        for (auto* c : boxes) c->setBounds (row2.removeFromLeft ((int) (unit * (dynamic_cast<juce::ComboBox*> (c) != nullptr ? 1.25f : 0.8f))).reduced (1, 0));
     }
     r.removeFromTop (4);
     analyserView.setBounds (r);
@@ -333,12 +406,23 @@ void RefDeckEditor::resized()
 // ---------------------------------------------------------------------------------------------------------------
 void RefDeckEditor::timerCallback()
 {
-    analyser.update (proc, 1.0 / 30.0);
+    const bool manualPlaying = proc.apvts.getRawParameterValue (ParamIDs::playMode)->load() > 2.5f
+                               && proc.apvts.getRawParameterValue (ParamIDs::manualPlay)->load() > 0.5f;
+    latchedPause = latchBtn.getToggleState() && ! proc.isHostPlaying() && ! manualPlaying;
+    const bool paused = freezeBtn.getToggleState() || latchedPause;
+    analyserView.frozen = paused;
+    if (paused) analyser.drain (proc);
+    else
+    {
+        analyser.update (proc, 1.0 / 30.0);
+        analyserView.tick();   // histories keep recording whichever page is showing
+    }
     if (! compact)
     {
-        if (page == Page::Playback) playbackView.tick(); else analyserView.tick();
+        if (page == Page::Playback) playbackView.tick(); else if (paused) analyserView.repaint();
         meters.tick();
         waveform.tick();
+        cueBtns.repaint();
         filterBar.tick();
     }
     updateABButtons();
@@ -438,20 +522,35 @@ void RefDeckEditor::setPage (Page p)
     const bool img = p == Page::StereoImage;
     const bool corr = p == Page::Correlation;
     const bool hist = corr && analyserView.corrHistory;
-    const bool freqPage = p != Page::Loudness && ! pb;
+    const bool spec = p == Page::Spectrum, loud = p == Page::Loudness;
+    const bool dyn = p == Page::Dynamics, psrView = dyn && ! analyserView.dynBands;
+    const bool freqPage = ! loud && ! pb && ! psrView && ! hist;   // pages with a frequency axis
     const bool full = ! compact;
-    styleBox.setVisible (freqPage && ! hist && full);
-    layoutBox.setVisible (freqPage && full);
-    weightBox.setVisible (freqPage && ! img && ! corr && full);
-    rangeBox.setVisible (p == Page::Spectrum && full);
+    styleBox.setVisible (freqPage && full);
+    layoutBox.setVisible (! loud && ! pb && full);
+    linesBtn.setVisible (spec && full);
+    weightBox.setVisible ((spec || p == Page::Stereo || (dyn && ! psrView)) && full);
+    rangeBox.setVisible (false);
     imgRangeBox.setVisible (img && full);
-    envHoldBox.setVisible ((img || (corr && ! hist)) && full);
-    for (auto* c : std::initializer_list<juce::Component*> { &zoomLoBox, &zoomHiBox }) c->setVisible ((img || (corr && ! hist)) && full);
+    envHoldBox.setVisible ((spec || img || (corr && ! hist)) && full);
+    zoomBtn.setVisible (freqPage && full);
     corrViewBox.setVisible (corr && full);
     corrRangeBtn.setVisible (corr && ! hist && full);
-    histWindowBox.setVisible (hist && full);
-    holdBox.setTooltip (img || corr ? "Average: how smoothly the lines follow the music" : "Meter hold / averaging time");
-    for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &waveform, &loopBtn, &cueZeroBtn, &holdBox, &showABtn, &showBBtn })
+    dynViewBox.setVisible (dyn && full);
+    psrTargetBox.setVisible (psrView && full);
+    postFilterBtn.setVisible (psrView && full);
+    loudTargetBox.setVisible (loud && full);
+    for (auto* b : { &histIBtn, &histSBtn, &histMBtn }) b->setVisible (loud && full);
+    histWindowBox.setVisible ((hist || psrView || loud) && full);
+    autoScaleBtn.setVisible ((psrView || loud) && full);
+    for (auto* b : { &freezeBtn, &latchBtn }) b->setVisible (! pb && full);
+    holdBox.setVisible (! pb && ! loud && ! psrView && full);
+    holdBox.setTooltip (spec ? "Average time for the spectrum's Average line (Infinite = whole song since the last reset)"
+                             : "Average: how smoothly the lines follow the music");
+    layoutBox.setSelectedItemIndex (pageLayout[(int) p], juce::dontSendNotification);
+    analyserView.layout = (Layout) pageLayout[(int) p];
+    zoomBtn.setButtonText (analyserView.zoomLink ? "Zoom: filter" : (std::abs (analyserView.zoomLoHz - 20.0) < 1 && std::abs (analyserView.zoomHiHz - 20000.0) < 1 ? "Zoom" : "Zoom *"));
+    for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &waveform, &loopBtn, &cueBtns, &showABtn, &showBBtn })
         c->setVisible (! pb && ! compact);
     playbackView.setVisible (pb && ! compact);
     if (freqPage)
@@ -467,7 +566,7 @@ void RefDeckEditor::setPage (Page p)
 void RefDeckEditor::updateMatchModeLabels()
 {
     shownTarget = proc.targetLufs.load();
-    matchModeBox.changeItemText (3, "To target (" + juce::String (shownTarget, 0) + " LUFS)");
+    matchModeBox.changeItemText (3, "To target (" + juce::String (juce::roundToInt (shownTarget)) + " LUFS)");
 }
 
 void RefDeckEditor::doMatch()
@@ -489,20 +588,21 @@ void RefDeckEditor::showSettingsMenu()
     juce::PopupMenu targets;
     for (int i = 0; i < (int) std::size (kTargets); ++i)
         targets.addItem (100 + i, kTargets[i].label, true, std::abs (proc.targetLufs.load() - kTargets[i].lufs) < 0.01f);
-    m.addSubMenu ("Target loudness (" + juce::String (proc.targetLufs.load(), 0) + " LUFS)", targets);
+    m.addSubMenu ("Target loudness (" + juce::String (juce::roundToInt (proc.targetLufs.load())) + " LUFS)", targets);
     m.addSeparator();
     m.addSectionHeader ("Sync mode");
     m.addItem (2, "Set sync start to Ableton's current position (" + Theme::formatTime (proc.getHostTimeSec()) + ")");
     m.addItem (3, "Reset sync start to 0:00 (currently " + Theme::formatTime (proc.syncStartSec.load()) + ")");
     juce::PopupMenu nudge;
     for (int i = 0; i < (int) std::size (kNudges); ++i)
-        nudge.addItem (200 + i, (kNudges[i] > 0 ? "+" : "") + juce::String (kNudges[i], 0) + " ms", true, std::abs (proc.nudgeMs.load() - kNudges[i]) < 0.01f);
-    m.addSubMenu ("Sync offset / delay compensation (" + juce::String (proc.nudgeMs.load(), 0) + " ms)", nudge);
+        nudge.addItem (200 + i, (kNudges[i] > 0 ? "+" : "") + juce::String (juce::roundToInt (kNudges[i])) + " ms", true, std::abs (proc.nudgeMs.load() - kNudges[i]) < 0.01f);
+    m.addSubMenu ("Sync offset / delay compensation (" + juce::String (juce::roundToInt (proc.nudgeMs.load())) + " ms)", nudge);
     m.addSeparator();
     juce::PopupMenu sizes;
     const char* sizeNames[] = { "S", "M", "L", "XL" };
     for (int i = 0; i < 4; ++i) sizes.addItem (300 + i, sizeNames[i], true, uiSize == i && ! compact);
     m.addSubMenu ("Window size", sizes);
+    showAnalysisSettings (m);
     m.addSeparator();
     m.addItem (4, "RefDeck " + juce::String (JucePlugin_VersionString), false, false);
 
@@ -520,6 +620,8 @@ void RefDeckEditor::showSettingsMenu()
         }
         if (r >= 200 && r < 200 + (int) std::size (kNudges)) proc.nudgeMs.store (kNudges[r - 200]);
         if (r >= 300 && r < 304) { if (compact) setCompact (false); setUiSize (r - 300); }
+        if (r >= 400 && r <= 402) { analyser.setFftOrder (12 + (r - 400)); saveUiState(); }
+        if (r == 410) editMultiBandEdges();
     });
 }
 
@@ -567,6 +669,25 @@ void RefDeckEditor::saveUiState()
     u.setProperty ("zoomLo", zoomLoBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("zoomHi", zoomHiBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("corrView", corrViewBox.getSelectedItemIndex(), nullptr);
+    {
+        juce::StringArray l; for (int v : pageLayout) l.add (juce::String (v));
+        u.setProperty ("layouts", l.joinIntoString (","), nullptr);
+    }
+    u.setProperty ("top", topBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("lines", juce::String (analyserView.showPeak ? "P" : "") + (analyserView.showHold ? "H" : "") + (analyserView.showAvg ? "A" : ""), nullptr);
+    u.setProperty ("zoomLink", analyserView.zoomLink, nullptr);
+    u.setProperty ("freeze", freezeBtn.getToggleState(), nullptr);
+    u.setProperty ("latch", latchBtn.getToggleState(), nullptr);
+    u.setProperty ("dynView", dynViewBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("psrTarget", psrTargetBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("postFilter", postFilterBtn.getToggleState(), nullptr);
+    u.setProperty ("autoScale", autoScaleBtn.getToggleState(), nullptr);
+    u.setProperty ("histISM", juce::String (histIBtn.getToggleState() ? "I" : "") + (histSBtn.getToggleState() ? "S" : "") + (histMBtn.getToggleState() ? "M" : ""), nullptr);
+    u.setProperty ("fftOrder", analyser.getFftOrder(), nullptr);
+    {
+        juce::StringArray e; for (double v : analyser.getMultiBandEdges()) e.add (juce::String (juce::roundToInt (v)));
+        u.setProperty ("mbEdges", e.joinIntoString (","), nullptr);
+    }
     u.setProperty ("histWindow", histWindowBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("corrRange", corrRangeBtn.getToggleState(), nullptr);
     u.setProperty ("uiSize", uiSize, nullptr);
@@ -584,6 +705,36 @@ void RefDeckEditor::loadUiState()
     zoomLoBox.setSelectedItemIndex (u.getProperty ("zoomLo", 0), juce::sendNotificationSync);
     zoomHiBox.setSelectedItemIndex (u.getProperty ("zoomHi", 0), juce::sendNotificationSync);
     corrViewBox.setSelectedItemIndex (u.getProperty ("corrView", 0), juce::sendNotificationSync);
+    {
+        auto l = juce::StringArray::fromTokens (u.getProperty ("layouts", "").toString(), ",", "");
+        const int legacy = (int) u.getProperty ("layout", 2);
+        for (int i = 0; i < 7; ++i) pageLayout[i] = juce::jlimit (0, 2, i < l.size() ? l[i].getIntValue() : legacy);
+    }
+    topBox.setSelectedItemIndex (u.getProperty ("top", 0), juce::sendNotificationSync);
+    {
+        const auto lines = u.getProperty ("lines", "PA").toString();
+        analyserView.showPeak = lines.containsChar ('P'); analyserView.showHold = lines.containsChar ('H'); analyserView.showAvg = lines.containsChar ('A');
+    }
+    analyserView.zoomLink = (bool) u.getProperty ("zoomLink", false);
+    freezeBtn.setToggleState (u.getProperty ("freeze", false), juce::dontSendNotification);
+    latchBtn.setToggleState (u.getProperty ("latch", false), juce::dontSendNotification);
+    dynViewBox.setSelectedItemIndex (u.getProperty ("dynView", 0), juce::sendNotificationSync);
+    psrTargetBox.setSelectedItemIndex (u.getProperty ("psrTarget", 3), juce::sendNotificationSync);
+    postFilterBtn.setToggleState (u.getProperty ("postFilter", false), juce::sendNotificationSync);
+    autoScaleBtn.setToggleState (u.getProperty ("autoScale", false), juce::sendNotificationSync);
+    {
+        const auto ism = u.getProperty ("histISM", "S").toString();
+        histIBtn.setToggleState (ism.containsChar ('I'), juce::sendNotificationSync);
+        histSBtn.setToggleState (ism.containsChar ('S'), juce::sendNotificationSync);
+        histMBtn.setToggleState (ism.containsChar ('M'), juce::sendNotificationSync);
+    }
+    analyser.setFftOrder ((int) u.getProperty ("fftOrder", 13));
+    {
+        auto e = juce::StringArray::fromTokens (u.getProperty ("mbEdges", "").toString(), ",", "");
+        if (e.size() == 5) { std::vector<double> v; for (auto& x : e) v.push_back (x.getDoubleValue()); analyser.setMultiBandEdges (v); }
+    }
+    for (int i = 0; i < (int) std::size (kTargets); ++i)
+        if (std::abs (kTargets[i].lufs - proc.targetLufs.load()) < 0.01f) loudTargetBox.setSelectedItemIndex (i, juce::dontSendNotification);
     histWindowBox.setSelectedItemIndex (u.getProperty ("histWindow", 0), juce::sendNotificationSync);
     corrRangeBtn.setToggleState (u.getProperty ("corrRange", true), juce::sendNotificationSync);
     layoutBox.setSelectedItemIndex (u.getProperty ("layout", 2), juce::sendNotificationSync);
@@ -595,4 +746,94 @@ void RefDeckEditor::loadUiState()
     uiSize = juce::jlimit (0, 3, (int) u.getProperty ("uiSize", 1));
     compact = u.getProperty ("compact", false);
     setPage ((Page) juce::jlimit (0, 6, (int) u.getProperty ("page", 0)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+void RefDeckEditor::showLinesMenu()
+{
+    juce::PopupMenu m;
+    m.addItem (1, "Peak (fast line)", true, analyserView.showPeak);
+    m.addItem (2, "Hold (held peaks, time in the Hold box)", true, analyserView.showHold);
+    m.addItem (3, "Average (time in the Avg box; Infinite = whole song)", true, analyserView.showAvg);
+    m.addSeparator();
+    m.addItem (4, "Restart the average");
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&linesBtn), [this] (int r)
+    {
+        if (r == 1) analyserView.showPeak = ! analyserView.showPeak;
+        if (r == 2) analyserView.showHold = ! analyserView.showHold;
+        if (r == 3) analyserView.showAvg = ! analyserView.showAvg;
+        if (r == 4) analyser.resetSpectrum();
+        if (! analyserView.showPeak && ! analyserView.showHold && ! analyserView.showAvg) analyserView.showAvg = true;
+        saveUiState();
+        analyserView.repaint();
+    });
+}
+
+void RefDeckEditor::showZoomMenu()
+{
+    juce::PopupMenu m, lo, hi, top, range;
+    for (int i = 0; i < (int) std::size (kZoomLo); ++i) lo.addItem (100 + i, Theme::formatHz (kZoomLo[i]), true, zoomLoBox.getSelectedItemIndex() == i);
+    for (int i = 0; i < (int) std::size (kZoomHi); ++i) hi.addItem (200 + i, Theme::formatHz (kZoomHi[i]), true, zoomHiBox.getSelectedItemIndex() == i);
+    m.addItem (1, "Follow the listening filter (link)", true, analyserView.zoomLink);
+    m.addSubMenu ("Lowest frequency", lo, ! analyserView.zoomLink);
+    m.addSubMenu ("Highest frequency", hi, ! analyserView.zoomLink);
+    m.addItem (2, "Full range (20 Hz - 20 kHz)");
+    if (page == Page::Spectrum)
+    {
+        m.addSeparator();
+        const char* tops[] = { "0 dB", "+6 dB", "+12 dB", "+24 dB", "+36 dB" };
+        for (int i = 0; i < 5; ++i) top.addItem (300 + i, tops[i], true, topBox.getSelectedItemIndex() == i);
+        const char* ranges[] = { "36 dB", "48 dB", "60 dB", "90 dB" };
+        for (int i = 0; i < 4; ++i) range.addItem (400 + i, ranges[i], true, rangeBox.getSelectedItemIndex() == i);
+        m.addSubMenu ("Top of the dB scale", top);
+        m.addSubMenu ("dB range shown", range);
+    }
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&zoomBtn), [this] (int r)
+    {
+        if (r == 1) analyserView.zoomLink = ! analyserView.zoomLink;
+        if (r == 2) { zoomLoBox.setSelectedItemIndex (0); zoomHiBox.setSelectedItemIndex (0); analyserView.zoomLink = false; }
+        if (r >= 100 && r < 200) zoomLoBox.setSelectedItemIndex (r - 100);
+        if (r >= 200 && r < 300) zoomHiBox.setSelectedItemIndex (r - 200);
+        if (r >= 300 && r < 400) topBox.setSelectedItemIndex (r - 300);
+        if (r >= 400 && r < 500) rangeBox.setSelectedItemIndex (r - 400);
+        saveUiState();
+        setPage (page);
+    });
+}
+
+void RefDeckEditor::showAnalysisSettings (juce::PopupMenu& m)
+{
+    juce::PopupMenu a;
+    const int order = analyser.getFftOrder();
+    a.addItem (400, "FFT 4096 points (faster, less low-end detail)", true, order == 12);
+    a.addItem (401, "FFT 8192 points (default)", true, order == 13);
+    a.addItem (402, "FFT 16384 points (finest low end, slower response)", true, order == 14);
+    a.addSeparator();
+    juce::StringArray e;
+    for (double v : analyser.getMultiBandEdges()) e.add (Theme::formatHz (v));
+    a.addItem (410, "Multi-band ranges... (" + e.joinIntoString (" / ") + ")");
+    m.addSubMenu ("Analysis", a);
+}
+
+void RefDeckEditor::editMultiBandEdges()
+{
+    auto* w = new juce::AlertWindow ("Multi-band ranges", "The five crossover points (Hz) between Sub, Low, Low-mid, Mid, High-mid and High.",
+                                     juce::MessageBoxIconType::NoIcon, this);
+    const char* names[] = { "Sub / Low", "Low / Low-mid", "Low-mid / Mid", "Mid / High-mid", "High-mid / High" };
+    const auto& edges = analyser.getMultiBandEdges();
+    for (int i = 0; i < 5; ++i) w->addTextEditor ("e" + juce::String (i), juce::String (juce::roundToInt (edges[(size_t) i])), names[i]);
+    w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Factory", 2);
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([this, w] (int r)
+    {
+        if (r == 1)
+        {
+            std::vector<double> v;
+            for (int i = 0; i < 5; ++i) v.push_back (juce::jlimit (25.0, 19000.0, w->getTextEditorContents ("e" + juce::String (i)).getDoubleValue()));
+            analyser.setMultiBandEdges (v);
+        }
+        if (r == 2) analyser.setMultiBandEdges ({ 60, 250, 500, 2000, 6000 });
+        saveUiState();
+    }), true);
 }

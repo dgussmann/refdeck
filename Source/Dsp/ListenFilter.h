@@ -51,7 +51,7 @@ public:
     void process (float* L, float* R, int n, double centreHz, double widthOct, int slopeDbPerOct, bool on,
                   FilterType type = FilterType::Band)
     {
-        const int order = slopeDbPerOct >= 48 ? 8 : 6;
+        const int order = std::clamp ((slopeDbPerOct / 12) * 2, 2, 8);   // 12/24/36/48 dB/oct = order 2/4/6/8
         if (order != curOrder || type != curType) { curOrder = order; curType = type; curLogC = -1; reset(); }
 
         const double targetLogC = std::log2 (std::max (10.0, centreHz));
@@ -84,6 +84,9 @@ public:
         if (wet < 1e-6 && ! on) { wet = 0; reset(); }
     }
 
+    // Measuring copies run fully filtered from the first sample (no fade-in)
+    void snapOn() { wet = 1.0; }
+
     // magnitude response (for tests / drawing)
     double magnitudeAt (double hz) const
     {
@@ -107,7 +110,7 @@ public:
     void setImmediate (double centreHz, double widthOct, int slope, FilterType type = FilterType::Band)
     {
         curType = type;
-        curOrder = slope >= 48 ? 8 : 6;
+        curOrder = std::clamp ((slope / 12) * 2, 2, 8);
         curLogC = std::log2 (centreHz); curW = widthOct; update();
     }
 

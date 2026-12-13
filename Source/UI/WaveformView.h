@@ -2,6 +2,68 @@
 #include "Theme.h"
 #include "../PluginProcessor.h"
 
+// Four cue buttons for the selected reference.
+//   click an empty cue: set it at the playhead.  click a set cue: make it active and jump there.
+//   right-click: set to playhead / delete.
+class CueButtons : public juce::Component, public juce::SettableTooltipClient
+{
+public:
+    explicit CueButtons (RefDeckProcessor& p) : proc (p)
+    {
+        setTooltip ("Cues 1-4: click an empty cue to set it at the playhead, click a set cue to jump there. Right-click for more. Drag markers on the waveform to move them.");
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto t = proc.getTrack (proc.getSelectedIndex());
+        const float w = getWidth() / (float) RefTrack::kCues;
+        for (int i = 0; i < RefTrack::kCues; ++i)
+        {
+            auto r = juce::Rectangle<float> (w * i, 0, w, (float) getHeight()).reduced (1.5f, 1.0f);
+            const bool set = t && t->cues[i].load() >= 0.0;
+            const bool active = t && t->activeCue.load() == i;
+            g.setColour (active ? Theme::cue.withAlpha (0.75f) : set ? Theme::panelHi.brighter (0.15f) : Theme::panelHi.darker (0.2f));
+            g.fillRoundedRectangle (r, 3);
+            g.setColour (active ? Theme::bg : set ? Theme::text : Theme::textDim);
+            g.setFont (Theme::font (12.0f, true));
+            g.drawText (juce::String (i + 1), r, juce::Justification::centred);
+        }
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        auto t = proc.getTrack (proc.getSelectedIndex());
+        if (t == nullptr || t->state.load() != RefTrack::Ready) return;
+        const int i = juce::jlimit (0, RefTrack::kCues - 1, (int) (e.x / (getWidth() / (float) RefTrack::kCues)));
+        const double rate = proc.getSampleRateSafe() > 0 ? proc.getSampleRateSafe() : 48000.0;
+        const double here = juce::jlimit (0.0, t->lengthSec.load(), (double) t->playPos.load() / rate);
+        if (e.mods.isPopupMenu())
+        {
+            juce::PopupMenu m;
+            m.addItem (1, "Set cue " + juce::String (i + 1) + " to the playhead (" + Theme::formatTime (here) + ")");
+            m.addItem (2, "Delete cue " + juce::String (i + 1), i > 0 && t->cues[i].load() >= 0.0);
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this), [this, t, i, here] (int r)
+            {
+                if (r == 1) { t->setCue (i, here); t->selectCue (i); }
+                if (r == 2) t->deleteCue (i);
+                if (onChange) onChange();
+                repaint();
+            });
+            return;
+        }
+        if (t->cues[i].load() < 0.0) t->setCue (i, here);
+        t->selectCue (i);
+        proc.requestSeek (t->cueSec.load());
+        if (onChange) onChange();
+        repaint();
+    }
+
+    std::function<void()> onChange;
+
+private:
+    RefDeckProcessor& proc;
+};
+
 // Zoomable overview of the selected reference with playhead, cue marker and loop region.
 //   click         set the cue point (and jump there, except in Sync mode)
 //   alt-click     jump without moving the cue
@@ -73,7 +135,7 @@ public:
             g.setFont (Theme::font (12.0f, true));
             for (auto [lane, name] : { std::pair<juce::Rectangle<float>, const char*> { top, "L" }, { lanes, "R" } })
             {
-                auto tag = juce::Rectangle<float> (lane.getX() + 4, lane.getY() + 4, 18, 16);
+                auto tag = juce::Rectangle<float> (lane.getRight() - 22, lane.getY() + 4, 18, 16);   // right edge: cue flags sit top-left
                 g.setColour (Theme::bg.withAlpha (0.85f)); g.fillRoundedRectangle (tag, 3);
                 g.setColour (Theme::text); g.drawText (name, tag, juce::Justification::centred);
             }
@@ -81,12 +143,21 @@ public:
         else
             drawLane (inner, t->thumbMin, t->thumbMax);
 
-        // cue
-        const float cx = xForTime (t->cueSec.load(), inner);
-        g.setColour (Theme::cue);
-        g.drawVerticalLine ((int) cx, inner.getY(), inner.getBottom());
-        juce::Path tri; tri.addTriangle (cx - 5, inner.getY(), cx + 5, inner.getY(), cx, inner.getY() + 7);
-        g.fillPath (tri);
+        // cues 1-4 (the active one bright)
+        for (int c = 0; c < RefTrack::kCues; ++c)
+        {
+            const double ct = t->cues[c].load();
+            if (ct < 0.0) continue;
+            const float cx = xForTime (ct, inner);
+            if (cx < inner.getX() - 6 || cx > inner.getRight() + 6) continue;
+            const bool active = t->activeCue.load() == c;
+            g.setColour (active ? Theme::cue : Theme::cue.withAlpha (0.45f));
+            g.drawVerticalLine ((int) cx, inner.getY(), inner.getBottom());
+            auto flag = juce::Rectangle<float> (cx, inner.getY(), 13, 13);
+            g.fillRect (flag);
+            g.setColour (Theme::bg); g.setFont (Theme::font (10.0f, true));
+            g.drawText (juce::String (c + 1), flag, juce::Justification::centred);
+        }
 
         // playhead
         const double rate = proc.getSampleRateSafe() > 0 ? proc.getSampleRateSafe() : 48000.0;
@@ -98,7 +169,7 @@ public:
         }
 
         g.setColour (Theme::textDim); g.setFont (Theme::font (11.0f));
-        g.drawText (Theme::formatTime (std::max (0.0, ph)) + " / " + Theme::formatTime (len) + "   cue " + Theme::formatTime (t->cueSec.load())
+        g.drawText (Theme::formatTime (std::max (0.0, ph)) + " / " + Theme::formatTime (len) + "   cue " + juce::String (t->activeCue.load() + 1) + " at " + Theme::formatTime (t->cueSec.load())
                         + (viewLen < len - 0.01 ? "   zoom x" + juce::String (len / viewLen, 1) : juce::String()),
                     r.reduced (8, 3), juce::Justification::bottomRight);
     }
@@ -108,15 +179,28 @@ public:
         auto t = proc.getTrack (proc.getSelectedIndex());
         if (t == nullptr || t->state.load() != RefTrack::Ready) return;
         const double tm = timeForX (e.position.x);
+        const int near = cueNear (*t, e.position.x);
+        if (e.mods.isPopupMenu())
+        {
+            if (near > 0) { t->deleteCue (near); if (onChange) onChange(); }
+            return;
+        }
         if (e.mods.isShiftDown()) { shiftDragging = true; dragAnchor = tm; t->loopStartSec.store (tm); t->loopEndSec.store (tm); return; }
         if (e.mods.isAltDown()) { proc.requestSeek (tm); return; }
-        t->cueSec.store (tm);
+        if (near >= 0) { t->selectCue (near); draggingCue = near; proc.requestSeek (t->cueSec.load()); if (onChange) onChange(); return; }
+        t->setCue (t->activeCue.load(), tm);
+        draggingCue = t->activeCue.load();
         proc.requestSeek (tm);
         if (onChange) onChange();
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (draggingCue >= 0 && e.getDistanceFromDragStart() > 2)
+        {
+            if (auto t = proc.getTrack (proc.getSelectedIndex())) { t->setCue (draggingCue, timeForX (e.position.x)); repaint(); }
+            return;
+        }
         if (! shiftDragging) return;
         auto t = proc.getTrack (proc.getSelectedIndex());
         if (t == nullptr) return;
@@ -126,8 +210,16 @@ public:
         repaint();
     }
 
-    void mouseUp (const juce::MouseEvent&) override
+    void mouseUp (const juce::MouseEvent& e) override
     {
+        if (draggingCue >= 0)
+        {
+            if (e.getDistanceFromDragStart() > 2)
+                if (auto t = proc.getTrack (proc.getSelectedIndex())) { t->selectCue (draggingCue); proc.requestSeek (t->cueSec.load()); }
+            draggingCue = -1;
+            if (onChange) onChange();
+            return;
+        }
         if (! shiftDragging) return;
         shiftDragging = false;
         if (auto t = proc.getTrack (proc.getSelectedIndex()))
@@ -171,7 +263,25 @@ private:
         return juce::jmax (0.0, viewStart + viewLen * juce::jlimit (0.0, 1.0, (double) ((x - r.getX()) / r.getWidth())));
     }
 
+    // a cue marker under the mouse: its line (+-5 px) or its numbered flag to the right of the line
+    int cueNear (const RefTrack& t, float x) const
+    {
+        auto inner = getLocalBounds().toFloat().reduced (2, 4);
+        int best = -1; float bestD = 1e9f;
+        for (int c = 0; c < RefTrack::kCues; ++c)
+        {
+            const double ct = t.cues[c].load();
+            if (ct < 0.0) continue;
+            const float lx = xForTime (ct, inner);
+            if (x < lx - 5.0f || x > lx + 14.0f) continue;
+            const float d = std::abs (x - lx);
+            if (d < bestD) { bestD = d; best = c; }
+        }
+        return best;
+    }
+
     RefDeckProcessor& proc;
+    int draggingCue = -1;
     double viewStart = 0, viewLen = 1e9;
     bool shiftDragging = false;
     double dragAnchor = 0;

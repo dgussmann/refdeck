@@ -36,6 +36,8 @@ RefDeckProcessor::RefDeckProcessor()
 
     meterA.prepare (48000.0);
     meterB.prepare (48000.0);
+    meterAF.prepare (48000.0, 600.0);
+    meterBF.prepare (48000.0, 600.0);
 }
 
 RefDeckProcessor::~RefDeckProcessor()
@@ -64,7 +66,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout RefDeckProcessor::createLayo
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::filterWidth, 1 }, "Filter width",
                                                   NormalisableRange<float> (1.0f, 10.0f, 0.01f), 2.0f, AudioParameterFloatAttributes().withLabel ("oct")));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::filterSlope, 1 }, "Filter slope",
-                                                   StringArray { "36 dB/oct", "48 dB/oct" }, 1));
+                                                   StringArray { "12 dB/oct", "24 dB/oct", "36 dB/oct", "48 dB/oct" }, 3));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::filterType, 1 }, "Filter type",
                                                    StringArray { "Band", "Low-pass", "High-pass" }, 0));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::monitorMode, 1 }, "Monitor",
@@ -91,7 +93,12 @@ void RefDeckProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
     meterA.prepare (sampleRate);
     meterB.prepare (sampleRate);
+    meterAF.prepare (sampleRate, 600.0);
+    meterBF.prepare (sampleRate, 600.0);
     filter.prepare (sampleRate);
+    filterA2.prepare (sampleRate);
+    filterB2.prepare (sampleRate);
+    pfBuf.setSize (2, samplesPerBlock * 2 + 32, false, false, true);
     monitor.prepare (sampleRate);
     for (auto* s : { &gainA, &gainB, &bMix }) s->reset (sampleRate, 0.015);
     gainA.setCurrentAndTargetValue (1.0f);
@@ -274,11 +281,30 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         juce::FloatVectorOperations::multiply (tL, aL, ga, n);
         juce::FloatVectorOperations::multiply (tR, aR, ga, n);
         fifoA.push (tL, tR, n);
+        const bool post = postFilterMeters.load();
+        const auto ftype = (FilterType) juce::jlimit (0, 2, (int) pFilterType->load());
+        if (post)
+        {
+            // dynamics of just the listening filter's band (Dynamics page, Post-filter)
+            float* pL = pfBuf.getWritePointer (0); float* pR = pfBuf.getWritePointer (1);
+            juce::FloatVectorOperations::copy (pL, tL, n); juce::FloatVectorOperations::copy (pR, tR, n);
+            filterA2.snapOn();
+            filterA2.process (pL, pR, n, pFilterFreq->load(), pFilterWidth->load(), getFilterSlopeDb(), true, ftype);
+            meterAF.process (pL, pR, n, playing || mode == PlayMode::Manual);
+        }
         if (bAudible)
         {
             juce::FloatVectorOperations::multiply (tL, bL, gb, n);
             juce::FloatVectorOperations::multiply (tR, bR, gb, n);
             fifoB.push (tL, tR, n);
+            if (post)
+            {
+                float* pL = pfBuf.getWritePointer (0); float* pR = pfBuf.getWritePointer (1);
+                juce::FloatVectorOperations::copy (pL, tL, n); juce::FloatVectorOperations::copy (pR, tR, n);
+                filterB2.snapOn();
+                filterB2.process (pL, pR, n, pFilterFreq->load(), pFilterWidth->load(), getFilterSlopeDb(), true, ftype);
+                meterBF.process (pL, pR, n, true);
+            }
         }
     }
 
@@ -298,7 +324,7 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     if (R != L)
     {
         monitor.process (L, R, n, (MonitorMode) juce::jlimit (0, 4, (int) pMonitorMode->load()), pSwapLR->load() > 0.5f);
-        filter.process (L, R, n, pFilterFreq->load(), pFilterWidth->load(), pFilterSlope->load() > 0.5f ? 48 : 36,
+        filter.process (L, R, n, pFilterFreq->load(), pFilterWidth->load(), getFilterSlopeDb(),
                         pFilterOn->load() > 0.5f, (FilterType) juce::jlimit (0, 2, (int) pFilterType->load()));
     }
 
@@ -594,6 +620,10 @@ void RefDeckProcessor::getStateInformation (juce::MemoryBlock& dest)
         juce::ValueTree c ("Track");
         c.setProperty ("path", t->file.getFullPathName(), nullptr);
         c.setProperty ("cue", t->cueSec.load(), nullptr);
+        juce::StringArray cues;
+        for (int k = 0; k < RefTrack::kCues; ++k) cues.add (juce::String (t->cues[k].load(), 4));
+        c.setProperty ("cues", cues.joinIntoString (","), nullptr);
+        c.setProperty ("activeCue", t->activeCue.load(), nullptr);
         c.setProperty ("loopStart", t->loopStartSec.load(), nullptr);
         c.setProperty ("loopEnd", t->loopEndSec.load(), nullptr);
         c.setProperty ("loopOn", t->loopOn.load(), nullptr);
@@ -648,6 +678,14 @@ void RefDeckProcessor::setStateInformation (const void* data, int size)
         juce::File f (c.getProperty ("path").toString());
         auto t = makeTrack (f);
         t->cueSec.store (c.getProperty ("cue", 0.0));
+        {
+            auto cues = juce::StringArray::fromTokens (c.getProperty ("cues").toString(), ",", "");
+            if (cues.size() == RefTrack::kCues)
+                for (int k = 0; k < RefTrack::kCues; ++k) t->cues[k].store (cues[k].getDoubleValue());
+            else
+                t->cues[0].store (t->cueSec.load());   // sessions from before multiple cues
+            t->activeCue.store (juce::jlimit (0, RefTrack::kCues - 1, (int) c.getProperty ("activeCue", 0)));
+        }
         t->loopStartSec.store (c.getProperty ("loopStart", 0.0));
         t->loopEndSec.store (c.getProperty ("loopEnd", 0.0));
         t->loopOn.store (c.getProperty ("loopOn", false));

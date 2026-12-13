@@ -92,11 +92,17 @@ private:
         g.setColour (Theme::bg); g.fillRoundedRectangle (bar, 3);
         auto yFor = [&bar] (float v) { return juce::jmap (juce::jlimit (-48.0f, 0.0f, v), -48.0f, 0.0f, bar.getBottom(), bar.getY()); };
         const float st = m.shortTerm.load(), mo = m.momentary.load();
+        const float tgtLevel = proc.targetLufs.load();
         if (live && st > -99)
         {
-            const float y = yFor (st + gain);
+            const float y = yFor (st + gain), yT = yFor (tgtLevel);
             g.setColour (c.withAlpha (0.8f));
-            g.fillRect (juce::Rectangle<float>::leftTopRightBottom (bar.getX() + 2, y, bar.getRight() - 2, bar.getBottom() - 1));
+            g.fillRect (juce::Rectangle<float>::leftTopRightBottom (bar.getX() + 2, std::max (y, yT), bar.getRight() - 2, bar.getBottom() - 1));
+            if (y < yT) // the part above the target shows red
+            {
+                g.setColour (Theme::warn.withAlpha (0.9f));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (bar.getX() + 2, y, bar.getRight() - 2, yT));
+            }
         }
         if (live && mo > -99) { g.setColour (juce::Colours::white); g.fillRect (bar.getX() + 2, yFor (mo + gain) - 1, bar.getWidth() - 4, 2.0f); }
         const float tgt = proc.targetLufs.load();
@@ -172,7 +178,7 @@ public:
         width.setNumDecimalPlacesToDisplay (1);
         width.setTextValueSuffix (" oct");
         width.setTooltip ("Filter width (scroll on the graph to change it)");
-        slope.addItemList ({ "36 dB/oct", "48 dB/oct" }, 1);
+        slope.addItemList ({ "12 dB/oct", "24 dB/oct", "36 dB/oct", "48 dB/oct" }, 1);
         typeBox.addItemList ({ "Band", "Low-pass", "High-pass" }, 1);
         typeBox.setTooltip ("Band: hear only a range.  Low-pass: hear everything below.  High-pass: hear everything above");
         presetsBtn.onClick = [this] { presetMenu(); };

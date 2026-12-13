@@ -19,11 +19,41 @@ struct RefTrack
     std::atomic<int> state { Loading };
     std::atomic<double> lengthSec { 0.0 };
 
+    RefTrack()
+    {
+        cues[0].store (0.0);
+        for (int i = 1; i < kCues; ++i) cues[i].store (-1.0);
+    }
+
     // Per-track user settings (kept when you switch tracks)
+    // Up to four cue markers (-1 = unused). cueSec is the active one: Cue mode restarts there, Sync lines it up.
+    static constexpr int kCues = 4;
+    std::atomic<double> cues[kCues];
+    std::atomic<int> activeCue { 0 };
     std::atomic<double> cueSec { 0.0 };
+
+    void setCue (int i, double sec)
+    {
+        if (i < 0 || i >= kCues) return;
+        cues[i].store (sec);
+        if (activeCue.load() == i) cueSec.store (std::max (0.0, sec));
+    }
+    bool selectCue (int i)
+    {
+        if (i < 0 || i >= kCues || cues[i].load() < 0.0) return false;
+        activeCue.store (i);
+        cueSec.store (cues[i].load());
+        return true;
+    }
+    void deleteCue (int i)
+    {
+        if (i < 0 || i >= kCues) return;
+        cues[i].store (i == 0 ? 0.0 : -1.0);   // cue 1 always exists (falls back to the start)
+        if (activeCue.load() == i) { activeCue.store (0); cueSec.store (cues[0].load()); }
+    }
     std::atomic<double> loopStartSec { 0.0 }, loopEndSec { 0.0 };
     std::atomic<bool> loopOn { false };
-    std::atomic<float> matchGainDb { 0.0f };
+    std::atomic<float> matchGainDb { 0.0f };   // the track's gain: set by Match, or by hand (+-24 dB)
 
     // Analysis results (offline, whole file)
     std::atomic<float> lufs { -100.0f }, truePeak { -100.0f }, range { -1.0f };

@@ -125,6 +125,9 @@ public:
 
     juce::AudioProcessorValueTreeState apvts;
     refdeck::LoudnessMeter meterA, meterB;  // pre-match; add match gain for display
+    refdeck::LoudnessMeter meterAF, meterBF; // post-match, through the listening filter (Dynamics page post-filter)
+    std::atomic<bool> postFilterMeters { false };
+    int getFilterSlopeDb() const { return ((int) pFilterSlope->load() + 1) * 12; }
     StereoFifo fifoA, fifoB;                // post-match signals for the analyser
     std::atomic<float> outPeakL { 0.0f }, outPeakR { 0.0f };
     std::atomic<bool> refRunning { false };
@@ -162,7 +165,8 @@ private:
     std::atomic<juce::int64> seekRequest { -1 };
 
     // audio-thread state
-    refdeck::ListenFilter filter;
+    refdeck::ListenFilter filter, filterA2, filterB2;
+    juce::AudioBuffer<float> pfBuf;
     refdeck::MonitorMatrix monitor;
     juce::AudioBuffer<float> refBuf, aBuf;
     juce::SmoothedValue<float> gainA, gainB, bMix;

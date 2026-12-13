@@ -3,10 +3,13 @@
 #include "../PluginProcessor.h"
 
 // Reference playlist: click = select, double-click = select and listen (B), drag = reorder, x = remove.
-class TrackRows : public juce::Component
+class TrackRows : public juce::Component, public juce::SettableTooltipClient
 {
 public:
-    explicit TrackRows (RefDeckProcessor& p) : proc (p) {}
+    explicit TrackRows (RefDeckProcessor& p) : proc (p)
+    {
+        setTooltip ("Gain box: drag up/down to trim a reference (Shift = fine), double-click to reset. Match sets it for you.");
+    }
 
     static constexpr int rowH = 34;
 
@@ -36,6 +39,15 @@ public:
             auto x = r.removeFromRight (20);
             if (i == hoverRow) { g.setColour (Theme::textDim); g.drawText (juce::CharPointer_UTF8 ("\xc3\x97"), x, juce::Justification::centred); }
 
+            // per-track gain box (set by Match, or trimmed by hand)
+            auto gb = r.removeFromRight (kGainW).reduced (2, 6).toFloat();
+            r.removeFromRight (4);
+            const float gdb = t.matchGainDb.load();
+            g.setColour (Theme::bg.withAlpha (0.7f)); g.fillRoundedRectangle (gb, 3);
+            g.setColour (std::abs (gdb) > 0.01f ? Theme::text : Theme::textDim);
+            g.setFont (Theme::font (11.5f, std::abs (gdb) > 0.01f));
+            g.drawText (Theme::formatDb (gdb), gb, juce::Justification::centred);
+
             auto top = r.removeFromTop (r.getHeight() / 2 + 2);
             g.setColour (isSel ? Theme::text : Theme::text.withAlpha (0.85f));
             g.setFont (Theme::font (13.5f, isSel));
@@ -49,8 +61,6 @@ public:
             else
             {
                 info = Theme::formatLufs (t.lufs.load()) + " LUFS   " + Theme::formatDb (t.truePeak.load()) + " dBTP   " + Theme::formatTime (t.lengthSec.load());
-                const float m = t.matchGainDb.load();
-                if (std::abs (m) > 0.01f) info << "   match " << Theme::formatDb (m);
                 g.setColour (Theme::textDim);
             }
             g.drawText (info, r, juce::Justification::topLeft, true);
@@ -70,12 +80,20 @@ public:
     void mouseMove (const juce::MouseEvent& e) override { const int r = rowAt (e.y); if (r != hoverRow) { hoverRow = r; repaint(); } }
     void mouseExit (const juce::MouseEvent&) override { hoverRow = -1; repaint(); }
 
+    bool inGainBox (int x) const { return x > getWidth() - 24 - kGainW - 4 && x <= getWidth() - 24; }
+
     void mouseDown (const juce::MouseEvent& e) override
     {
         const int r = rowAt (e.y);
         if (r < 0) return;
         if (e.mods.isPopupMenu()) { showRowMenu (r); return; }
         if (e.x > getWidth() - 24) { proc.removeTrack (r); refresh(); return; }
+        if (inGainBox (e.x))
+        {
+            gainRow = r;
+            gainStart = tracks[(size_t) r]->matchGainDb.load();
+            return;
+        }
         proc.selectTrack (r);
         dragFrom = r; dropAt = -1;
         repaint();
@@ -84,11 +102,20 @@ public:
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         const int r = rowAt (e.y);
+        if (r >= 0 && inGainBox (e.x)) { tracks[(size_t) r]->matchGainDb.store (0.0f); repaint(); return; }
         if (r >= 0 && e.x <= getWidth() - 24) { proc.selectTrack (r); proc.setMonitorB (true); }
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (gainRow >= 0 && gainRow < (int) tracks.size())
+        {
+            const float step = e.mods.isShiftDown() ? 0.02f : 0.1f;   // dB per pixel
+            const float v = juce::jlimit (-24.0f, 24.0f, gainStart - (float) e.getDistanceFromDragStartY() * step);
+            tracks[(size_t) gainRow]->matchGainDb.store (std::round (v * 10.0f) / 10.0f);
+            repaint();
+            return;
+        }
         if (dragFrom < 0 || e.getDistanceFromDragStart() < 6) return;
         dropAt = juce::jlimit (0, (int) tracks.size(), (e.y + rowH / 2) / rowH);
         repaint();
@@ -96,6 +123,7 @@ public:
 
     void mouseUp (const juce::MouseEvent&) override
     {
+        if (gainRow >= 0) { gainRow = -1; return; }
         if (dragFrom >= 0 && dropAt >= 0)
         {
             int to = dropAt > dragFrom ? dropAt - 1 : dropAt;
@@ -113,6 +141,7 @@ private:
         juce::PopupMenu m;
         m.addItem (1, "Listen to this reference (B)");
         m.addItem (3, "Show file in Finder");
+        m.addItem (5, "Reset gain to 0 dB");
         m.addSeparator();
         m.addItem (4, "Remove");
         m.showMenuAsync (juce::PopupMenu::Options(), [this, r] (int res)
@@ -122,13 +151,16 @@ private:
             if (res == 1) { proc.selectTrack (r); proc.setMonitorB (true); }
             if (res == 3) t->file.revealToUser();
             if (res == 4) proc.removeTrack (r);
+            if (res == 5) t->matchGainDb.store (0.0f);
             refresh();
         });
     }
 
     RefDeckProcessor& proc;
     std::vector<RefTrackPtr> tracks;
-    int hoverRow = -1, dragFrom = -1, dropAt = -1;
+    int hoverRow = -1, dragFrom = -1, dropAt = -1, gainRow = -1;
+    float gainStart = 0.0f;
+    static constexpr int kGainW = 48;
 };
 
 class TrackList : public juce::Component

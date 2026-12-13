@@ -94,8 +94,21 @@ public:
         loopBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.6f));
         loopBtn.setTooltip ("Loop the region drawn with Shift-drag on the waveform");
         loopBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) t->loopOn.store (loopBtn.getToggleState()); };
-        cueZeroBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) { t->cueSec.store (0.0); proc.requestSeek (0.0); } };
+        cueBtns.onChange = [this] { wave.repaint(); };
+        addAndMakeVisible (cueBtns);
+        gainSlider.setSliderStyle (juce::Slider::LinearBar);
+        gainSlider.setRange (-24.0, 24.0, 0.1);
+        gainSlider.setTextValueSuffix (" dB");
+        gainSlider.setDoubleClickReturnValue (true, 0.0);
+        gainSlider.setColour (juce::Slider::trackColourId, Theme::streamB.withAlpha (0.35f));
+        gainSlider.setColour (juce::Slider::backgroundColourId, Theme::bg);
+        gainSlider.setTooltip ("This reference's gain (set by Match or by hand). Drag, or double-click to reset");
+        gainSlider.onValueChange = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) t->matchGainDb.store ((float) gainSlider.getValue()); };
+        addAndMakeVisible (gainSlider);
         addAndMakeVisible (loopBtn);
+        cueZeroBtn.setButtonText ("To start");
+        cueZeroBtn.setTooltip ("Jump to the start of the reference (cues are kept)");
+        cueZeroBtn.onClick = [this] { proc.requestSeek (0.0); };
         addAndMakeVisible (cueZeroBtn);
 
         // sync start in bars / beats / 16ths / ms
@@ -135,15 +148,17 @@ public:
         lowField.onTextChange = [this] { edgeEdited (true); };
         highField.onTextChange = [this] { edgeEdited (false); };
 
-        for (auto& nb : namedBands())
+        bands = factoryBands();
+        loadBands (proc.uiState.getProperty ("namedBands").toString());
+        for (int i = 0; i < (int) bands.size(); ++i)
         {
-            auto* b = bandBtns.add (new juce::TextButton (nb.name));
-            b->setTooltip (Theme::formatHz (nb.lo) + " - " + Theme::formatHz (nb.hi) + ". Click again to turn off");
+            auto* b = bandBtns.add (new juce::TextButton (bands[(size_t) i].name));
             b->setColour (juce::TextButton::buttonOnColourId, Theme::filter.withAlpha (0.6f));
-            const double lo = nb.lo, hi = nb.hi;
-            b->onClick = [this, lo, hi] { bandClicked (lo, hi); };
+            b->onClick = [this, i] { bandClicked (bands[(size_t) i].lo, bands[(size_t) i].hi); };
+            b->addMouseListener (this, false);   // right-click menu
             addAndMakeVisible (b);
         }
+        updateBandTooltips();
         spotBtn.setTooltip ("Two-octave band at the current position");
         spotBtn.setColour (juce::TextButton::buttonOnColourId, Theme::filter.withAlpha (0.6f));
         spotBtn.onClick = [this]
@@ -170,12 +185,16 @@ public:
         const bool on = proc.apvts.getRawParameterValue (ParamIDs::filterOn)->load() > 0.5f;
         for (int i = 0; i < typeBtns.size(); ++i) typeBtns[i]->setToggleState (i == type, juce::dontSendNotification);
         const auto e = currentFilterRange (proc.apvts);
-        auto bands = namedBands();
         for (int i = 0; i < bandBtns.size(); ++i)
             bandBtns[i]->setToggleState (on && type == 0 && std::abs (std::log2 (e.lowHz / bands[(size_t) i].lo)) < 0.02
                                                           && std::abs (std::log2 (e.highHz / bands[(size_t) i].hi)) < 0.02,
                                          juce::dontSendNotification);
-        if (auto t = proc.getTrack (proc.getSelectedIndex())) loopBtn.setToggleState (t->loopOn.load(), juce::dontSendNotification);
+        if (auto t = proc.getTrack (proc.getSelectedIndex()))
+        {
+            loopBtn.setToggleState (t->loopOn.load(), juce::dontSendNotification);
+            if (! gainSlider.isMouseButtonDown()) gainSlider.setValue (t->matchGainDb.load(), juce::dontSendNotification);
+        }
+        cueBtns.repaint();
 
         refreshFields (false);
         bigAB.repaint();
@@ -236,6 +255,8 @@ public:
         g.drawText ("LISTEN", filterLabel, juce::Justification::centredLeft);
         g.drawText ("BANDS", bandsLabel, juce::Justification::centredLeft);
         g.drawText ("MONITOR", monitorLabel, juce::Justification::centredLeft);
+        g.drawText ("TRACK GAIN", gainLabel.reduced (4, 0), juce::Justification::centredLeft);
+        g.drawText ("CUES", cuesLabel.reduced (4, 0), juce::Justification::centredLeft);
         g.setFont (Theme::font (11.5f));
         g.drawText ("Low", lowLabel, juce::Justification::centredRight);
         g.drawText ("High", highLabel, juce::Justification::centredRight);
@@ -278,6 +299,12 @@ public:
         auto wbtns = r.removeFromRight (96);
         loopBtn.setBounds (wbtns.removeFromTop (34).reduced (4, 2));
         cueZeroBtn.setBounds (wbtns.removeFromTop (34).reduced (4, 2));
+        wbtns.removeFromTop (6);
+        gainLabel = wbtns.removeFromTop (14);
+        gainSlider.setBounds (wbtns.removeFromTop (26).reduced (4, 1));
+        wbtns.removeFromTop (8);
+        cuesLabel = wbtns.removeFromTop (14);
+        cueBtns.setBounds (wbtns.removeFromTop (28).reduced (3, 1));
         wave.setBounds (r);
 
         // controls along the bottom, full width
@@ -310,10 +337,77 @@ public:
 
 private:
     struct NamedBand { const char* name; double lo, hi; };
-    static std::vector<NamedBand> namedBands()
+    static std::vector<NamedBand> factoryBands()
     {
         return { { "Sub", 20, 60 }, { "Bass", 60, 250 }, { "Low Mid", 250, 800 }, { "Mid", 800, 3000 }, { "High", 3000, 20000 } };
     }
+    std::vector<NamedBand> bands;
+
+    // "lo-hi,lo-hi,..." <-> the named bands' edges
+    juce::String bandsToString() const
+    {
+        juce::StringArray a;
+        for (auto& b : bands) a.add (juce::String (b.lo, 1) + "-" + juce::String (b.hi, 1));
+        return a.joinIntoString (",");
+    }
+    void loadBands (const juce::String& s)
+    {
+        auto parts = juce::StringArray::fromTokens (s, ",", "");
+        if (parts.size() != (int) bands.size()) return;
+        for (int i = 0; i < parts.size(); ++i)
+        {
+            const double lo = parts[i].upToFirstOccurrenceOf ("-", false, false).getDoubleValue();
+            const double hi = parts[i].fromFirstOccurrenceOf ("-", false, false).getDoubleValue();
+            if (lo > 0 && hi > lo) { bands[(size_t) i].lo = lo; bands[(size_t) i].hi = hi; }
+        }
+    }
+    static juce::File userBandsFile()
+    {
+        return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("RefDeck").getChildFile ("NamedBands.txt");
+    }
+    void bandsChanged()
+    {
+        proc.uiState.setProperty ("namedBands", bandsToString(), nullptr);
+        updateBandTooltips();
+    }
+    void updateBandTooltips()
+    {
+        for (int i = 0; i < bandBtns.size() && i < (int) bands.size(); ++i)
+            bandBtns[i]->setTooltip (Theme::formatHz (bands[(size_t) i].lo) + " - " + Theme::formatHz (bands[(size_t) i].hi)
+                                     + ". Click again to turn off. Type new Low/High edges while it's on to change it. Right-click for defaults");
+    }
+    int activeBandIndex() const
+    {
+        if (proc.apvts.getRawParameterValue (ParamIDs::filterOn)->load() < 0.5f || (int) proc.apvts.getRawParameterValue (ParamIDs::filterType)->load() != 0) return -1;
+        const auto e = currentFilterRange (proc.apvts);
+        for (int i = 0; i < (int) bands.size(); ++i)
+            if (std::abs (std::log2 (e.lowHz / bands[(size_t) i].lo)) < 0.02 && std::abs (std::log2 (e.highHz / bands[(size_t) i].hi)) < 0.02) return i;
+        return -1;
+    }
+
+public:
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        const int i = bandBtns.indexOf (dynamic_cast<juce::TextButton*> (e.eventComponent));
+        if (i < 0 || ! e.mods.isPopupMenu()) return;
+        juce::PopupMenu m;
+        const auto factory = factoryBands();
+        m.addItem (1, juce::String ("Restore ") + bands[(size_t) i].name + " (" + Theme::formatHz (factory[(size_t) i].lo) + " - " + Theme::formatHz (factory[(size_t) i].hi) + ")");
+        m.addItem (2, "Restore all bands to factory");
+        m.addSeparator();
+        m.addItem (3, "Save all bands as my defaults");
+        m.addItem (4, "Restore all bands to my defaults", userBandsFile().existsAsFile());
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (bandBtns[i]), [this, i] (int r)
+        {
+            const auto f = factoryBands();
+            if (r == 1) bands[(size_t) i] = f[(size_t) i];
+            if (r == 2) bands = f;
+            if (r == 3) { userBandsFile().getParentDirectory().createDirectory(); userBandsFile().replaceWithText (bandsToString()); }
+            if (r == 4) loadBands (userBandsFile().loadFileAsString());
+            bandsChanged();
+        });
+    }
+private:
 
     static void styleField (juce::Label& l)
     {
@@ -371,9 +465,16 @@ private:
         if (type == 1 || type == 2) setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) juce::jlimit (20.0, 20000.0, v));
         else
         {
+            const int named = activeBandIndex();   // typing new edges while a named band is on edits that band
             const auto e = currentFilterRange (proc.apvts);
             if (low) setBand (v, std::max (e.highHz, v * 2.0));
             else     setBand (std::min (e.lowHz, v / 2.0), v);
+            if (named >= 0)
+            {
+                const auto n = currentFilterRange (proc.apvts);
+                bands[(size_t) named].lo = n.lowHz; bands[(size_t) named].hi = n.highHz;
+                bandsChanged();
+            }
         }
         turnFilterOn();
         refreshFields (true);
@@ -400,7 +501,7 @@ private:
         if (! force && anyEditing()) return;
 
         const auto b = refdeck::secondsToBarsBeats (proc.syncStartSec.load(), proc.getHostBpm(), proc.getTimeSigNum(), proc.getTimeSigDen());
-        const juce::String vals[] = { juce::String (b.bar), juce::String (b.beat), juce::String (b.sixteenth), juce::String (b.ms, 0) };
+        const juce::String vals[] = { juce::String (b.bar), juce::String (b.beat), juce::String (b.sixteenth), juce::String (juce::roundToInt (b.ms)) };
         for (int i = 0; i < 4; ++i) offsetFields[i]->setText (vals[i], juce::dontSendNotification);
 
         const int type = (int) proc.apvts.getRawParameterValue (ParamIDs::filterType)->load();
@@ -436,8 +537,10 @@ private:
                 auto yFor = [&bar] (float x) { return juce::jmap (juce::jlimit (-48.0f, 0.0f, x), -48.0f, 0.0f, bar.getBottom(), bar.getY()); };
                 if (v > -99)
                 {
+                    const float yT = yFor (tgt);
                     g.setColour (col.withAlpha (i == 0 ? 0.95f : 0.65f));
-                    g.fillRect (bar.withTop (yFor (v)).reduced (2, 0));
+                    g.fillRect (bar.withTop (std::max (yFor (v), yT)).reduced (2, 0));
+                    if (yFor (v) < yT) { g.setColour (Theme::warn.withAlpha (0.9f)); g.fillRect (bar.withTop (yFor (v)).withBottom (yT).reduced (2, 0)); }
                 }
                 g.setColour (Theme::cue.withAlpha (0.7f));
                 g.drawHorizontalLine ((int) yFor (tgt), bar.getX(), bar.getRight());
@@ -461,6 +564,9 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchOnAtt;
     juce::TextButton setBtn { "Set" }, resetBtn { "Reset" }, spotBtn { "Spot" };
     juce::OwnedArray<juce::Label> offsetFields;
+    CueButtons cueBtns { proc };
+    juce::Slider gainSlider;
+    juce::Rectangle<int> gainLabel, cuesLabel;
     juce::Label lowField, highField;
     juce::Rectangle<int> headerArea, meterArea, labelsArea, syncLabel, filterLabel, bandsLabel, monitorLabel, lowLabel, highLabel, tempoArea;
 };

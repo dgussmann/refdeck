@@ -100,6 +100,13 @@ int main()
         check (low < -40, "filter rejects 125 Hz, 2 oct below the edge (dB)", low);
         check (high < -40, "filter rejects 8 kHz (dB)", high);
 
+        for (int slope : { 12, 24 })
+        {
+            ListenFilter q; q.prepare (48000); q.setImmediate (1000, 2, slope);
+            const double oneOct = 20 * std::log10 (q.magnitudeAt (250));   // an octave below the 500 Hz edge
+            char name[64]; std::snprintf (name, sizeof name, "%d dB/oct slope: about %d dB down an octave out", slope, slope);
+            check (oneOct < -(slope - 4.0) && oneOct > -(slope + 4.0), name, oneOct);
+        }
         ListenFilter g; g.prepare (48000); g.setImmediate (1000, 2, 36);
         const double low36 = 20 * std::log10 (g.magnitudeAt (125));
         check (low36 < -30 && low36 > low, "36 dB/oct slope is gentler than 48", low36);

@@ -65,8 +65,19 @@ private:
     juce::OwnedArray<juce::TextButton> pageBtns;
     juce::ComboBox styleBox, layoutBox, rangeBox, holdBox, weightBox;
     juce::ComboBox imgRangeBox, envHoldBox, zoomLoBox, zoomHiBox;   // Stereo Image page (Hold + zoom also on Correlation)
-    juce::ComboBox corrViewBox, histWindowBox;                      // Correlation page
+    juce::ComboBox corrViewBox, histWindowBox;                      // Correlation page (window also Dynamics / Loudness)
     juce::TextButton corrRangeBtn { "Range" };
+    juce::ComboBox topBox;                                          // spectrum Zoom dB top (driven by the Zoom menu)
+    juce::TextButton linesBtn { "Lines" }, zoomBtn { "Zoom" }, freezeBtn { "Freeze" }, latchBtn { "Latch" };
+    juce::ComboBox dynViewBox, psrTargetBox, loudTargetBox;
+    juce::TextButton postFilterBtn { "Filtered" }, autoScaleBtn { "Auto scale" };
+    juce::TextButton histIBtn { "I" }, histSBtn { "S" }, histMBtn { "M" };
+    int pageLayout[7] = { 2, 2, 2, 2, 2, 2, 2 };   // Single / Dual / Layered remembered per page
+    bool latchedPause = false;
+    void showLinesMenu();
+    void showZoomMenu();
+    void showAnalysisSettings (juce::PopupMenu& m);
+    void editMultiBandEdges();
     juce::TextButton showABtn { "A" }, showBBtn { "B" };
 
     // compact view
@@ -79,7 +90,8 @@ private:
     MeterPanel meters { proc };
     FilterBar filterBar { proc, analyserView };
     PlaybackView playbackView { proc };
-    juce::TextButton loopBtn { "Loop" }, cueZeroBtn { "Cue to start" };
+    juce::TextButton loopBtn { "Loop" };
+    CueButtons cueBtns { proc };
 
     Page page = Page::Spectrum;
     int pageStyle[7] = { 0, 2, 1, 4, 0, 0, 0 };   // graph style per page (indexed by Page)
