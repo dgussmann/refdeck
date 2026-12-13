@@ -116,6 +116,7 @@ public:
         for (int c = 0; c < 2; ++c) { makeKWeighting (fs, shelf[c], hp[c]); }
         subBlockLen = std::max (1, (int) std::lround (fs * 0.1));
         blocks.assign ((size_t) (maxSeconds * 10.0) + 4, 0.0f);
+        stBlocks.assign ((size_t) (maxSeconds * 10.0) + 4, 0.0f);
         reset();
     }
 
@@ -127,6 +128,7 @@ public:
         std::fill (std::begin (subPeak), std::end (subPeak), 0.0f);
         subIndex = 0; subCount = 0; accE = 0; accMs = 0; accPeak = 0; filled = 0;
         numBlocks.store (0);
+        numStBlocks.store (0);
         momentary.store (-100.0f); shortTerm.store (-100.0f);
         truePeakMax.store (-100.0f); truePeakNow.store (-100.0f); rms.store (-100.0f);
         shortTermPeak.store (-100.0f);
@@ -182,6 +184,32 @@ public:
         return k2 ? energyToLufs (sum2 / (double) k2) : -100.0f;
     }
 
+    // Loudness range (EBU Tech 3342): spread between the 10th and 95th percentile of gated short-term loudness.
+    // Returns -1 when there is not enough material yet. Safe to call from another thread.
+    float getLoudnessRange() const
+    {
+        const size_t count = std::min ((size_t) numStBlocks.load(), stBlocks.size());
+        std::vector<float> vals;
+        vals.reserve (count);
+        double sum = 0;
+        for (size_t i = 0; i < count; ++i)
+            if (energyToLufs (stBlocks[i]) > -70.0f) { vals.push_back (stBlocks[i]); sum += stBlocks[i]; }
+        if (vals.size() < 2) return -1.0f;
+        const float relGate = energyToLufs (sum / (double) vals.size()) - 20.0f;
+        std::vector<float> gated;
+        gated.reserve (vals.size());
+        for (float e : vals) { const float l = energyToLufs (e); if (l > relGate) gated.push_back (l); }
+        if (gated.size() < 2) return -1.0f;
+        auto pct = [&gated] (double p)
+        {
+            const size_t k = (size_t) std::lround (p * (double) (gated.size() - 1));
+            std::nth_element (gated.begin(), gated.begin() + (long) k, gated.end());
+            return gated[k];
+        };
+        const float lo = pct (0.10), hi = pct (0.95);
+        return std::max (0.0f, hi - lo);
+    }
+
     bool hasIntegrated() const { return getIntegrated() > -99.0f; }
     double getMeasuredSeconds() const { return numBlocks.load() * 0.1; }
 
@@ -227,6 +255,11 @@ private:
                 const int nb = numBlocks.load();
                 if ((size_t) nb < blocks.size()) { blocks[(size_t) nb] = (float) mE; numBlocks.store (nb + 1); }
             }
+            if (filled >= 30)
+            {
+                const int ns = numStBlocks.load();
+                if ((size_t) ns < stBlocks.size()) { stBlocks[(size_t) ns] = (float) meanOf (30); numStBlocks.store (ns + 1); }
+            }
         }
     }
 
@@ -236,12 +269,12 @@ private:
     int subBlockLen = 4800, subCount = 0, subIndex = 0, filled = 0;
     double accE = 0, accMs = 0; float accPeak = 0;
     double sub[30] {}, subMs[30] {}; float subPeak[30] {};
-    std::vector<float> blocks;
-    std::atomic<int> numBlocks { 0 };
+    std::vector<float> blocks, stBlocks;
+    std::atomic<int> numBlocks { 0 }, numStBlocks { 0 };
     std::atomic<bool> resetPending { false };
 };
 
-struct OfflineLoudness { float integrated = -100.0f, truePeak = -100.0f; };
+struct OfflineLoudness { float integrated = -100.0f, truePeak = -100.0f, range = -1.0f; };
 
 // Analyse a whole stereo buffer (used for reference tracks).
 inline OfflineLoudness analyseOffline (const float* L, const float* R, int64_t numSamples, double fs)
@@ -254,7 +287,7 @@ inline OfflineLoudness analyseOffline (const float* L, const float* R, int64_t n
         const int n = (int) std::min<int64_t> (chunk, numSamples - s);
         m.process (L + s, R ? R + s : nullptr, n, true);
     }
-    return { m.getIntegrated(), m.truePeakMax.load() };
+    return { m.getIntegrated(), m.truePeakMax.load(), m.getLoudnessRange() };
 }
 
 } // namespace refdeck

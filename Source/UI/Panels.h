@@ -21,6 +21,16 @@ public:
         faderB.setColour (juce::Slider::thumbColourId, Theme::streamB);
         attA = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::levelA, faderA);
         attB = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::levelB, faderB);
+
+        monitorBox.addItemList ({ "Stereo", "Mono", "Left", "Right", "Sides" }, 1);
+        monitorBox.setTooltip ("Monitor: Mono checks mono compatibility, Sides plays only the stereo (L-R) part. Applies to A and B");
+        monitorAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (p.apvts, ParamIDs::monitorMode, monitorBox);
+        swapBtn.setClickingTogglesState (true);
+        swapBtn.setTooltip ("Swap left and right");
+        swapBtn.setColour (juce::TextButton::buttonOnColourId, Theme::cue.withAlpha (0.55f));
+        swapAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::swapLR, swapBtn);
+        addAndMakeVisible (monitorBox);
+        addAndMakeVisible (swapBtn);
     }
 
     void tick()
@@ -28,6 +38,9 @@ public:
         const float decay = 0.86f;
         peakL = std::max (proc.outPeakL.exchange (0.0f), peakL * decay);
         peakR = std::max (proc.outPeakR.exchange (0.0f), peakR * decay);
+        // a non-stereo monitor mode is easy to forget: highlight it
+        const bool special = monitorBox.getSelectedItemIndex() > 0 || swapBtn.getToggleState();
+        monitorBox.setColour (juce::ComboBox::backgroundColourId, special ? Theme::cue.withAlpha (0.45f) : Theme::panelHi);
         repaint();
     }
 
@@ -37,13 +50,14 @@ public:
         auto r = meterArea;
         const int w = r.getWidth() / 3;
         float trackMatch = 0.0f;
-        if (auto t = proc.getTrack (proc.getSelectedIndex())) trackMatch = t->matchGainDb.load();
+        if (auto t = proc.getTrack (proc.getSelectedIndex())) trackMatch = proc.getTrackMatch (*t);
         drawLufsBar (g, r.removeFromLeft (w).reduced (3, 0), proc.meterA, proc.getMatchGainA(), Theme::streamA, "A", true);
         drawLufsBar (g, r.removeFromLeft (w).reduced (3, 0), proc.meterB, trackMatch, Theme::streamB, "B", proc.refRunning.load());
         drawPeak (g, r.reduced (3, 0));
 
         g.setColour (Theme::textDim); g.setFont (Theme::font (11.0f, true));
         g.drawText ("LEVEL", faderLabel, juce::Justification::centred);
+        g.drawText ("MONITOR", monitorLabel, juce::Justification::centredLeft);
         g.drawText ("A", faderA.getBounds().withHeight (14).translated (0, -14), juce::Justification::centred);
         g.drawText ("B", faderB.getBounds().withHeight (14).translated (0, -14), juce::Justification::centred);
     }
@@ -55,6 +69,12 @@ public:
         auto faders = r.removeFromBottom (juce::jmin (190, r.getHeight() / 2));
         faderLabel = faders.removeFromTop (14);
         faders.removeFromTop (14);
+        r.removeFromBottom (6);
+        auto mon = r.removeFromBottom (26);
+        swapBtn.setBounds (mon.removeFromRight (46));
+        mon.removeFromRight (4);
+        monitorBox.setBounds (mon);
+        monitorLabel = r.removeFromBottom (14);
         faderA.setBounds (faders.removeFromLeft (faders.getWidth() / 2).reduced (2, 0));
         faderB.setBounds (faders.reduced (2, 0));
         r.removeFromBottom (8);
@@ -117,7 +137,11 @@ private:
     RefDeckProcessor& proc;
     juce::Slider faderA, faderB;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attA, attB;
-    juce::Rectangle<int> meterArea, faderLabel;
+    juce::Rectangle<int> meterArea, faderLabel, monitorLabel;
+    juce::ComboBox monitorBox;
+    juce::TextButton swapBtn { "Swap" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> monitorAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> swapAtt;
     float peakL = 0, peakR = 0;
 };
 
@@ -136,19 +160,24 @@ public:
         spotBtn.setTooltip ("One-click two-octave filter at the current centre");
         spotBtn.onClick = [this]
         {
+            setParamPlain (proc.apvts, ParamIDs::filterType, 0.0f);
             setParamPlain (proc.apvts, ParamIDs::filterWidth, 2.0f);
             setParamPlain (proc.apvts, ParamIDs::filterOn, 1.0f);
             holdBtn.setToggleState (true, juce::sendNotification);
         };
-        width.setSliderStyle (juce::Slider::LinearHorizontal);
-        width.setTextBoxStyle (juce::Slider::TextBoxRight, false, 58, 20);
+        width.setSliderStyle (juce::Slider::LinearBar);   // compact: drag the box left/right or double-click to type
+        width.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 80, 20); // a bar slider draws its text box over the whole bar
+        width.setColour (juce::Slider::trackColourId, Theme::filter.withAlpha (0.35f));
+        width.setColour (juce::Slider::backgroundColourId, Theme::bg);
         width.setNumDecimalPlacesToDisplay (1);
         width.setTextValueSuffix (" oct");
         width.setTooltip ("Filter width (scroll on the graph to change it)");
         slope.addItemList ({ "36 dB/oct", "48 dB/oct" }, 1);
+        typeBox.addItemList ({ "Band", "Low-pass", "High-pass" }, 1);
+        typeBox.setTooltip ("Band: hear only a range.  Low-pass: hear everything below.  High-pass: hear everything above");
         presetsBtn.onClick = [this] { presetMenu(); };
 
-        for (auto* c : std::initializer_list<juce::Component*> { &onBtn, &holdBtn, &spotBtn, &width, &slope, &presetsBtn }) addAndMakeVisible (c);
+        for (auto* c : std::initializer_list<juce::Component*> { &onBtn, &holdBtn, &spotBtn, &typeBox, &width, &slope, &presetsBtn }) addAndMakeVisible (c);
         for (int i = 0; i < kSlots; ++i)
         {
             auto* b = slots.add (new juce::TextButton (juce::String (i + 1)));
@@ -159,6 +188,7 @@ public:
         onAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::filterOn, onBtn);
         widthAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::filterWidth, width);
         slopeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (p.apvts, ParamIDs::filterSlope, slope);
+        typeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (p.apvts, ParamIDs::filterType, typeBox);
 
         auto savedBank = proc.uiState.getChildWithName ("FilterBank");
         if (savedBank.isValid()) loadBankTree (savedBank);
@@ -181,24 +211,30 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (8, 5);
-        titleArea = r.removeFromLeft (48);
+        const bool narrow = getWidth() < 660;   // small window: Spot also lives on the Playback page
+        titleArea = narrow ? juce::Rectangle<int>() : r.removeFromLeft (48);
         onBtn.setBounds (r.removeFromLeft (42).reduced (2, 0));
         holdBtn.setBounds (r.removeFromLeft (48).reduced (2, 0));
-        spotBtn.setBounds (r.removeFromLeft (48).reduced (2, 0));
+        spotBtn.setVisible (! narrow);
+        if (! narrow) spotBtn.setBounds (r.removeFromLeft (48).reduced (2, 0));
         r.removeFromLeft (4);
-        presetsBtn.setBounds (r.removeFromRight (70).reduced (2, 0));
-        for (int i = kSlots - 1; i >= 0; --i) slots[i]->setBounds (r.removeFromRight (28).reduced (2, 0));
+        typeBox.setBounds (r.removeFromLeft (narrow ? 86 : 98).reduced (2, 0));
+        r.removeFromLeft (2);
+        presetsBtn.setBounds (r.removeFromRight (narrow ? 62 : 70).reduced (2, 0));
+        for (int i = kSlots - 1; i >= 0; --i) slots[i]->setBounds (r.removeFromRight (narrow ? 25 : 28).reduced (2, 0));
         r.removeFromRight (4);
-        slope.setBounds (r.removeFromRight (92).reduced (2, 0));
-        width.setBounds (r.removeFromLeft (juce::jlimit (110, 260, r.getWidth() - 8)));
+        slope.setBounds (r.removeFromRight (narrow ? 84 : 92).reduced (2, 0));
+        width.setBounds (r.removeFromLeft (juce::jlimit (70, 140, r.getWidth() - 4)).reduced (2, 2));
         bankLabel = r.reduced (4, 0);
     }
 
-    void tick() {}
+    void tick() { width.setEnabled ((int) proc.apvts.getRawParameterValue (ParamIDs::filterType)->load() == 0); }
+
+    void setHold (bool on) { holdBtn.setToggleState (on, juce::sendNotification); }
 
 private:
     static constexpr int kSlots = 6;
-    struct Slot { bool used = false; float freq = 1000, width = 2; int slope = 1; };
+    struct Slot { bool used = false; float freq = 1000, width = 2; int slope = 1; int type = 0; };
 
     void slotClicked (int i)
     {
@@ -207,7 +243,8 @@ private:
         {
             bank[i] = { true, proc.apvts.getRawParameterValue (ParamIDs::filterFreq)->load(),
                         proc.apvts.getRawParameterValue (ParamIDs::filterWidth)->load(),
-                        (int) proc.apvts.getRawParameterValue (ParamIDs::filterSlope)->load() };
+                        (int) proc.apvts.getRawParameterValue (ParamIDs::filterSlope)->load(),
+                        (int) proc.apvts.getRawParameterValue (ParamIDs::filterType)->load() };
             updateSlotLabels();
             saveUi();
             return;
@@ -218,6 +255,7 @@ private:
         setParamPlain (proc.apvts, ParamIDs::filterFreq, bank[i].freq);
         setParamPlain (proc.apvts, ParamIDs::filterWidth, bank[i].width);
         setParamPlain (proc.apvts, ParamIDs::filterSlope, (float) bank[i].slope);
+        setParamPlain (proc.apvts, ParamIDs::filterType, (float) bank[i].type);
         setParamPlain (proc.apvts, ParamIDs::filterOn, 1.0f);
         holdBtn.setToggleState (true, juce::sendNotification);
     }
@@ -244,6 +282,7 @@ private:
             s.setProperty ("freq", bank[i].freq, nullptr);
             s.setProperty ("width", bank[i].width, nullptr);
             s.setProperty ("slope", bank[i].slope, nullptr);
+            s.setProperty ("type", bank[i].type, nullptr);
             t.appendChild (s, nullptr);
         }
         return t;
@@ -256,7 +295,7 @@ private:
         {
             auto s = t.getChild (i);
             bank[i] = s.isValid() ? Slot { (bool) s.getProperty ("used"), (float) s.getProperty ("freq", 1000.0f),
-                                           (float) s.getProperty ("width", 2.0f), (int) s.getProperty ("slope", 1) }
+                                           (float) s.getProperty ("width", 2.0f), (int) s.getProperty ("slope", 1), (int) s.getProperty ("type", 0) }
                                   : Slot {};
         }
         updateSlotLabels();
@@ -337,7 +376,8 @@ private:
     juce::OwnedArray<juce::TextButton> slots;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> onAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> widthAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> slopeAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> slopeAtt, typeAtt;
+    juce::ComboBox typeBox;
     std::unique_ptr<juce::FileChooser> chooser;
     Slot bank[kSlots];
     juce::String presetName;

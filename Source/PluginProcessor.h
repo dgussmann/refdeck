@@ -5,6 +5,8 @@
 #include "Dsp/Loudness.h"
 #include "Dsp/ListenFilter.h"
 #include "Dsp/Matching.h"
+#include "Dsp/Monitor.h"
+#include "Dsp/MusicalTime.h"
 
 namespace ParamIDs
 {
@@ -18,6 +20,10 @@ namespace ParamIDs
     inline constexpr const char* filterFreq = "filterFreq";
     inline constexpr const char* filterWidth= "filterWidth";
     inline constexpr const char* filterSlope= "filterSlope";
+    inline constexpr const char* filterType = "filterType";
+    inline constexpr const char* monitorMode= "monitorMode";
+    inline constexpr const char* swapLR     = "swapLR";
+    inline constexpr const char* matchOn    = "matchOn";
 }
 
 enum class PlayMode { Sync = 0, Latch, Cue, Manual };
@@ -102,11 +108,19 @@ public:
     double getHostTimeSec() const { return hostTimeSec.load(); }
     bool isHostPlaying() const { return hostPlaying.load(); }
     double getSampleRateSafe() const { return currentRate.load(); }
+    double getHostBpm() const { return hostBpm.load(); }
+    int getTimeSigNum() const { return timeSigNum.load(); }
+    int getTimeSigDen() const { return timeSigDen.load(); }
 
     // ---- loudness matching ----
     bool applyMatch();                      // uses matchMode/targetLufs; false if there was nothing to match against
     void clearMatch();
-    float getMatchGainA() const { return matchGainA.load(); }
+    // Match gains as heard: 0 dB while the Match on/off switch is off. The stored values are kept.
+    bool isMatchOn() const { return pMatchOn->load() > 0.5f; }
+    float getMatchGainA() const { return isMatchOn() ? matchGainA.load() : 0.0f; }
+    float getStoredMatchGainA() const { return matchGainA.load(); }
+    float getTrackMatch (const RefTrack& t) const { return isMatchOn() ? t.matchGainDb.load() : 0.0f; }
+    void setMatchOn (bool on);
 
     // ---- editor lifecycle ----
     void editorClosing();
@@ -145,10 +159,13 @@ private:
     std::atomic<double> currentRate { 0.0 };
     std::atomic<double> hostTimeSec { 0.0 };
     std::atomic<bool> hostPlaying { false };
+    std::atomic<double> hostBpm { 120.0 };
+    std::atomic<int> timeSigNum { 4 }, timeSigDen { 4 };
     std::atomic<juce::int64> seekRequest { -1 };
 
     // audio-thread state
     refdeck::ListenFilter filter;
+    refdeck::MonitorMatrix monitor;
     juce::AudioBuffer<float> refBuf, aBuf;
     juce::SmoothedValue<float> gainA, gainB, bMix;
     int activeTrack = -1;      // index currently audible on B
@@ -161,6 +178,8 @@ private:
     std::atomic<float>* pPlayMode = nullptr; std::atomic<float>* pManual = nullptr;
     std::atomic<float>* pFilterOn = nullptr; std::atomic<float>* pFilterFreq = nullptr;
     std::atomic<float>* pFilterWidth = nullptr; std::atomic<float>* pFilterSlope = nullptr;
+    std::atomic<float>* pFilterType = nullptr;  std::atomic<float>* pMonitorMode = nullptr;
+    std::atomic<float>* pSwapLR = nullptr;     std::atomic<float>* pMatchOn = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RefDeckProcessor)
 };

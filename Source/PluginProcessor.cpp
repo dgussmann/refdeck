@@ -29,6 +29,10 @@ RefDeckProcessor::RefDeckProcessor()
     pFilterFreq = apvts.getRawParameterValue (ParamIDs::filterFreq);
     pFilterWidth= apvts.getRawParameterValue (ParamIDs::filterWidth);
     pFilterSlope= apvts.getRawParameterValue (ParamIDs::filterSlope);
+    pFilterType = apvts.getRawParameterValue (ParamIDs::filterType);
+    pMonitorMode= apvts.getRawParameterValue (ParamIDs::monitorMode);
+    pSwapLR     = apvts.getRawParameterValue (ParamIDs::swapLR);
+    pMatchOn    = apvts.getRawParameterValue (ParamIDs::matchOn);
 
     meterA.prepare (48000.0);
     meterB.prepare (48000.0);
@@ -61,6 +65,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout RefDeckProcessor::createLayo
                                                   NormalisableRange<float> (1.0f, 10.0f, 0.01f), 2.0f, AudioParameterFloatAttributes().withLabel ("oct")));
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::filterSlope, 1 }, "Filter slope",
                                                    StringArray { "36 dB/oct", "48 dB/oct" }, 1));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::filterType, 1 }, "Filter type",
+                                                   StringArray { "Band", "Low-pass", "High-pass" }, 0));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::monitorMode, 1 }, "Monitor",
+                                                   StringArray { "Stereo", "Mono", "Left", "Right", "Sides" }, 0));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::swapLR, 1 }, "Swap L/R", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::matchOn, 1 }, "Loudness match on", true));
     return l;
 }
 
@@ -82,6 +92,7 @@ void RefDeckProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     meterA.prepare (sampleRate);
     meterB.prepare (sampleRate);
     filter.prepare (sampleRate);
+    monitor.prepare (sampleRate);
     for (auto* s : { &gainA, &gainB, &bMix }) s->reset (sampleRate, 0.015);
     gainA.setCurrentAndTargetValue (1.0f);
     gainB.setCurrentAndTargetValue (1.0f);
@@ -164,6 +175,8 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         if (auto pos = ph->getPosition())
         {
             playing = pos->getIsPlaying();
+            if (auto bpm = pos->getBpm()) if (*bpm > 1.0) hostBpm.store (*bpm);
+            if (auto ts = pos->getTimeSignature()) if (ts->numerator > 0 && ts->denominator > 0) { timeSigNum.store (ts->numerator); timeSigDen.store (ts->denominator); }
             if (auto ts = pos->getTimeInSamples()) { hostSamples = *ts; timeValid = true; }
             else if (auto tsec = pos->getTimeInSeconds()) { hostSamples = (juce::int64) std::llround (*tsec * sr); timeValid = true; }
         }
@@ -216,7 +229,7 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             if (usable (t))
             {
                 renderReference (t, bL, bR, n, mode, running, hostSamples, timeValid);
-                trackMatchDb = t->matchGainDb.load();
+                trackMatchDb = getTrackMatch (*t);
                 bAudible = running;
             }
 
@@ -227,7 +240,7 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 juce::FloatVectorOperations::clear (xL, n);
                 juce::FloatVectorOperations::clear (xR, n);
                 renderReference (old, xL, xR, n, mode, running, hostSamples, timeValid);
-                const float oldGain = (float) dbToGain (old->matchGainDb.load());
+                const float oldGain = (float) dbToGain (getTrackMatch (*old));
                 const float newGain = (float) dbToGain (trackMatchDb);
                 const int f = std::min (n, kFadeLen);
                 for (int i = 0; i < n; ++i)
@@ -255,7 +268,7 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
     // ---- analyser feed (post-match) ----
     {
-        const float ga = (float) dbToGain (matchGainA.load()), gb = (float) dbToGain (trackMatchDb);
+        const float ga = (float) dbToGain (getMatchGainA()), gb = (float) dbToGain (trackMatchDb);
         float* tL = aBuf.getWritePointer (2);
         float* tR = aBuf.getWritePointer (3);
         juce::FloatVectorOperations::multiply (tL, aL, ga, n);
@@ -270,7 +283,7 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     }
 
     // ---- output: A/B crossfade with match + fader gains ----
-    gainA.setTargetValue ((float) dbToGain (pLevelA->load() + matchGainA.load()));
+    gainA.setTargetValue ((float) dbToGain (pLevelA->load() + getMatchGainA()));
     gainB.setTargetValue ((float) dbToGain (pLevelB->load() + trackMatchDb));
     bMix.setTargetValue (monB ? 1.0f : 0.0f);
     for (int i = 0; i < n; ++i)
@@ -281,9 +294,13 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         if (R != L) R[i] = aR[i] * ga + bR[i] * gb;
     }
 
-    // ---- listening filter ----
+    // ---- monitor mode (mono / L / R / sides / swap) and listening filter ----
     if (R != L)
-        filter.process (L, R, n, pFilterFreq->load(), pFilterWidth->load(), pFilterSlope->load() > 0.5f ? 48 : 36, pFilterOn->load() > 0.5f);
+    {
+        monitor.process (L, R, n, (MonitorMode) juce::jlimit (0, 4, (int) pMonitorMode->load()), pSwapLR->load() > 0.5f);
+        filter.process (L, R, n, pFilterFreq->load(), pFilterWidth->load(), pFilterSlope->load() > 0.5f ? 48 : 36,
+                        pFilterOn->load() > 0.5f, (FilterType) juce::jlimit (0, 2, (int) pFilterType->load()));
+    }
 
     const float pl = buffer.getMagnitude (0, 0, n);
     const float pr = buffer.getNumChannels() > 1 ? buffer.getMagnitude (1, 0, n) : pl;
@@ -340,6 +357,13 @@ void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate)
     std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (t->file));
     if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0) { fail(); return; }
 
+    t->formatName = reader->getFormatName();
+    t->sourceRate = reader->sampleRate;
+    t->bitDepth = (int) reader->bitsPerSample;
+    t->numChannels = (int) reader->numChannels;
+    t->isFloat = reader->usesFloatingPointData;
+    t->fileBytes = t->file.getSize();
+
     const auto srcLen = (int) std::min<juce::int64> (reader->lengthInSamples, (juce::int64) (kMaxSeconds * reader->sampleRate));
     const int pad = 512;
     juce::AudioBuffer<float> src (2, srcLen + pad);
@@ -372,23 +396,33 @@ void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate)
     const int len = out->getNumSamples();
     if (t->thumbMin.empty())
     {
-        std::vector<float> mn ((size_t) kThumbPoints, 0.0f), mx ((size_t) kThumbPoints, 0.0f);
+        const size_t np = (size_t) kThumbPoints;
+        std::vector<float> mn (np, 0.0f), mx (np, 0.0f), lmn (np, 0.0f), lmx (np, 0.0f), rmn (np, 0.0f), rmx (np, 0.0f);
         const float* l = out->getReadPointer (0);
         const float* r = out->getReadPointer (1);
         for (int p = 0; p < kThumbPoints; ++p)
         {
             const int s0 = (int) ((juce::int64) p * len / kThumbPoints), s1 = (int) ((juce::int64) (p + 1) * len / kThumbPoints);
-            float lo = 0, hi = 0;
-            for (int s = s0; s < s1; ++s) { const float v = 0.5f * (l[s] + r[s]); lo = std::min (lo, v); hi = std::max (hi, v); }
-            mn[(size_t) p] = lo; mx[(size_t) p] = hi;
+            float lo = 0, hi = 0, llo = 0, lhi = 0, rlo = 0, rhi = 0;
+            for (int s = s0; s < s1; ++s)
+            {
+                const float v = 0.5f * (l[s] + r[s]);
+                lo = std::min (lo, v); hi = std::max (hi, v);
+                llo = std::min (llo, l[s]); lhi = std::max (lhi, l[s]);
+                rlo = std::min (rlo, r[s]); rhi = std::max (rhi, r[s]);
+            }
+            const size_t k = (size_t) p;
+            mn[k] = lo; mx[k] = hi; lmn[k] = llo; lmx[k] = lhi; rmn[k] = rlo; rmx[k] = rhi;
         }
-        t->thumbMin = std::move (mn);
-        t->thumbMax = std::move (mx);
+        t->thumbMin = std::move (mn);  t->thumbMax = std::move (mx);
+        t->thumbLMin = std::move (lmn); t->thumbLMax = std::move (lmx);
+        t->thumbRMin = std::move (rmn); t->thumbRMax = std::move (rmx);
     }
 
     const auto ld = analyseOffline (out->getReadPointer (0), out->getReadPointer (1), len, rate);
     t->lufs.store (ld.integrated);
     t->truePeak.store (ld.truePeak);
+    t->range.store (ld.range);
     t->lengthSec.store (len / rate);
     if (t->loopEndSec.load() <= 0.0) t->loopEndSec.store (len / rate);
 
@@ -532,10 +566,21 @@ bool RefDeckProcessor::applyMatch()
     for (auto& t : snap) ref.push_back (t->state.load() == RefTrack::Ready ? t->lufs.load() : -100.0f);
     const auto r = computeMatch ((MatchMode) matchMode.load(), meterA.getIntegrated(), ref, getSelectedIndex(), targetLufs.load());
     if (! r.ok) return false;
+    setMatchOn (true);
     matchGainA.store (r.mixGainDb);
     for (size_t i = 0; i < snap.size(); ++i) snap[i]->matchGainDb.store (r.refGainDb[i]);
     sendChangeMessage();
     return true;
+}
+
+void RefDeckProcessor::setMatchOn (bool on)
+{
+    if (auto* p = apvts.getParameter (ParamIDs::matchOn))
+    {
+        p->beginChangeGesture();
+        p->setValueNotifyingHost (on ? 1.0f : 0.0f);
+        p->endChangeGesture();
+    }
 }
 
 void RefDeckProcessor::clearMatch()

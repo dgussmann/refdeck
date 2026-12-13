@@ -10,6 +10,18 @@ namespace refdeck
 
 struct FilterRange { double lowHz, highHz; };
 
+// Band: freq = centre, width in octaves.  LowPass / HighPass: freq = cutoff, width ignored.
+enum class FilterType { Band = 0, LowPass, HighPass };
+
+// What the filter lets through (for drawing / readouts): 0 or 1e9 mean "open".
+inline FilterRange passRange (FilterType t, double freq, double widthOct)
+{
+    if (t == FilterType::LowPass)  return { 0.0, freq };
+    if (t == FilterType::HighPass) return { freq, 1.0e9 };
+    const double half = std::pow (2.0, widthOct * 0.5);
+    return { freq / half, freq * half };
+}
+
 // centre (Hz) and width (octaves) -> edges
 inline FilterRange filterEdges (double centreHz, double widthOct)
 {
@@ -36,10 +48,11 @@ public:
     }
 
     // Processes a stereo block in place; `wet` 0..1 ramps between dry and filtered.
-    void process (float* L, float* R, int n, double centreHz, double widthOct, int slopeDbPerOct, bool on)
+    void process (float* L, float* R, int n, double centreHz, double widthOct, int slopeDbPerOct, bool on,
+                  FilterType type = FilterType::Band)
     {
         const int order = slopeDbPerOct >= 48 ? 8 : 6;
-        if (order != curOrder) { curOrder = order; curLogC = -1; reset(); }
+        if (order != curOrder || type != curType) { curOrder = order; curType = type; curLogC = -1; reset(); }
 
         const double targetLogC = std::log2 (std::max (10.0, centreHz));
         const double targetW = std::max (0.25, widthOct);
@@ -91,8 +104,9 @@ public:
         return mag;
     }
 
-    void setImmediate (double centreHz, double widthOct, int slope)
+    void setImmediate (double centreHz, double widthOct, int slope, FilterType type = FilterType::Band)
     {
+        curType = type;
         curOrder = slope >= 48 ? 8 : 6;
         curLogC = std::log2 (centreHz); curW = widthOct; update();
     }
@@ -100,7 +114,7 @@ public:
 private:
     void update()
     {
-        const auto e = filterEdges (std::pow (2.0, curLogC), curW);
+        const auto e = passRange (curType, std::pow (2.0, curLogC), curW);
         const double nyq = fs * 0.5;
         useHp = e.lowHz > 15.0;
         useLp = e.highHz < std::min (22000.0, nyq * 0.95);
@@ -128,6 +142,7 @@ private:
     double fs = 48000.0;
     Biquad hpS[2][kMaxSections], lpS[2][kMaxSections];
     int curOrder = 8;
+    FilterType curType = FilterType::Band;
     double curLogC = -1, curW = 2, wet = 0;
     bool useHp = true, useLp = true;
 };

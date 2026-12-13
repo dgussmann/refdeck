@@ -3,8 +3,25 @@
 #include "../Analyser.h"
 #include "../PluginProcessor.h"
 
-enum class Page { Spectrum = 0, Stereo, Correlation, Dynamics, Loudness };
+enum class Page { Spectrum = 0, Stereo, Correlation, Dynamics, Loudness, Playback };
 enum class Layout { Single = 0, Dual, Layered };
+
+// What the listening filter currently passes, from the parameters
+inline refdeck::FilterRange currentFilterRange (juce::AudioProcessorValueTreeState& s)
+{
+    return refdeck::passRange ((refdeck::FilterType) juce::jlimit (0, 2, (int) s.getRawParameterValue (ParamIDs::filterType)->load()),
+                               s.getRawParameterValue (ParamIDs::filterFreq)->load(),
+                               s.getRawParameterValue (ParamIDs::filterWidth)->load());
+}
+
+inline juce::String filterRangeText (juce::AudioProcessorValueTreeState& s)
+{
+    const auto t = (int) s.getRawParameterValue (ParamIDs::filterType)->load();
+    const auto e = currentFilterRange (s);
+    if (t == 1) return "below " + Theme::formatHz (e.highHz);
+    if (t == 2) return "above " + Theme::formatHz (e.lowHz);
+    return Theme::formatHz (juce::jmax (20.0, e.lowHz)) + " - " + Theme::formatHz (juce::jmin (20000.0, e.highHz));
+}
 
 inline void setParamPlain (juce::AudioProcessorValueTreeState& s, const char* id, float plain)
 {
@@ -122,7 +139,7 @@ private:
 
     float currentTrackMatch()
     {
-        if (auto t = proc.getTrack (proc.getSelectedIndex())) return t->matchGainDb.load();
+        if (auto t = proc.getTrack (proc.getSelectedIndex())) return proc.getTrackMatch (*t);
         return 0.0f;
     }
 
@@ -171,6 +188,7 @@ private:
             case Page::Correlation: lo = -1.0f; hi = 1.0f; break;
             case Page::Dynamics:    lo = 0.0f; hi = 24.0f; break;
             case Page::Loudness:
+            case Page::Playback:
             default:                lo = 0; hi = 1; break;
         }
     }
@@ -184,6 +202,7 @@ private:
             case Page::Correlation: return res.correlation[b];
             case Page::Dynamics:    return res.dynamicsDb[b];
             case Page::Loudness:
+            case Page::Playback:
             default:                return 0.0f;
         }
     }
@@ -197,6 +216,7 @@ private:
             case Page::Correlation: return (v >= 0 ? "+" : "") + juce::String (v, 2);
             case Page::Dynamics:    return juce::String (v, 1) + " dB";
             case Page::Loudness:
+            case Page::Playback:
             default:                return {};
         }
     }
@@ -293,20 +313,20 @@ private:
     void paintFilter (juce::Graphics& g, juce::Rectangle<float> r)
     {
         if (proc.apvts.getRawParameterValue (ParamIDs::filterOn)->load() < 0.5f) return;
-        const auto e = refdeck::filterEdges (proc.apvts.getRawParameterValue (ParamIDs::filterFreq)->load(),
-                                             proc.apvts.getRawParameterValue (ParamIDs::filterWidth)->load());
-        const float x0 = xForFreq (e.lowHz, r), x1 = xForFreq (e.highHz, r);
+        const auto e = currentFilterRange (proc.apvts);
+        const bool open0 = e.lowHz < 20.0, open1 = e.highHz > 20000.0;
+        const float x0 = open0 ? r.getX() : xForFreq (e.lowHz, r), x1 = open1 ? r.getRight() : xForFreq (e.highHz, r);
         g.setColour (Theme::filter.withAlpha (0.13f));
         g.fillRect (juce::Rectangle<float>::leftTopRightBottom (x0, r.getY(), x1, r.getBottom()));
         g.setColour (Theme::filter.withAlpha (0.8f));
-        g.drawVerticalLine ((int) x0, r.getY(), r.getBottom());
-        g.drawVerticalLine ((int) x1, r.getY(), r.getBottom());
+        if (! open0) g.drawVerticalLine ((int) x0, r.getY(), r.getBottom());
+        if (! open1) g.drawVerticalLine ((int) x1, r.getY(), r.getBottom());
         const float cx = xForFreq (proc.apvts.getRawParameterValue (ParamIDs::filterFreq)->load(), r);
         g.fillEllipse (cx - 5, r.getY() + 3, 10, 10);
         g.setFont (Theme::font (11.5f, true));
-        const auto label = Theme::formatHz (juce::jmax (20.0, e.lowHz)) + " - " + Theme::formatHz (juce::jmin (20000.0, e.highHz));
-        auto box = juce::Rectangle<float> (cx - 70, r.getY() + 15, 140, 16).constrainedWithin (r);
-        g.drawText (label, box, juce::Justification::centred);
+        // label sits at the bottom of the band so it never collides with the crosshair readout
+        auto box = juce::Rectangle<float> (0.5f * (x0 + x1) - 75, r.getBottom() - 20, 150, 16).constrainedWithin (r);
+        g.drawText (filterRangeText (proc.apvts), box, juce::Justification::centred);
     }
 
     void paintCrosshair (juce::Graphics& g, const std::vector<GraphArea>& areas)
@@ -353,7 +373,7 @@ private:
     void paintLoudness (juce::Graphics& g)
     {
         auto r = getLocalBounds().reduced (14);
-        auto cols = r.removeFromTop (juce::jmin (210, r.getHeight() / 2));
+        auto cols = r.removeFromTop (juce::jmin (236, r.getHeight() / 2 + 20));
         const float ga = proc.getMatchGainA(), gb = currentTrackMatch();
         auto column = [&] (juce::Rectangle<int> c, const refdeck::LoudnessMeter& m, float gain, int s, const juce::String& title)
         {
@@ -365,6 +385,7 @@ private:
             const float I = m.getIntegrated();
             auto add = [gain] (float v) { return v > -99 ? v + gain : -100.0f; };
             const float tpMax = add (m.truePeakMax.load());
+            const float lra = m.getLoudnessRange();
             struct Row { const char* name; juce::String value; const char* unit; };
             const Row rows[] = {
                 { "Integrated",  Theme::formatLufs (add (I)), "LUFS" },
@@ -374,9 +395,10 @@ private:
                 { "RMS (300 ms)", Theme::formatDb (add (m.rms.load())), "dBFS" },
                 { "PLR (dynamic range)", (I > -99 && tpMax > -99) ? juce::String (std::max (0.0f, tpMax - add (I)), 1) : juce::String ("--"), "LU" },
                 { "PSR (short-term)", (m.shortTerm.load() > -99) ? juce::String (std::max (0.0f, m.shortTermPeak.load() - m.shortTerm.load()), 1) : juce::String ("--"), "LU" },
+                { "Loudness range (LRA)", lra >= 0 ? juce::String (lra, 1) : juce::String ("--"), "LU" },
                 { "Measured", Theme::formatTime (m.getMeasuredSeconds()), "" },
             };
-            const int rowH = juce::jmax (16, c.getHeight() / 8);
+            const int rowH = juce::jmax (15, c.getHeight() / 9);
             for (auto& row : rows)
             {
                 auto line = c.removeFromTop (rowH);

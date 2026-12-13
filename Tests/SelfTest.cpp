@@ -3,6 +3,8 @@
 #include "Dsp/ListenFilter.h"
 #include "Dsp/Matching.h"
 #include "Dsp/Bands.h"
+#include "Dsp/Monitor.h"
+#include "Dsp/MusicalTime.h"
 #include <cstdio>
 #include <vector>
 
@@ -64,6 +66,18 @@ int main()
     }
 
     {
+        // EBU Tech 3342 case 1: 20 s at -20 dBFS then 20 s at -30 dBFS -> LRA 10 LU (+-1)
+        const double fs = 48000;
+        auto a = sine (fs, 1000.0, -20.0, 20.0), b = sine (fs, 1000.0, -30.0, 20.0);
+        a.insert (a.end(), b.begin(), b.end());
+        auto r = analyseOffline (a.data(), a.data(), (int64_t) a.size(), fs);
+        check (std::abs (r.range - 10.0f) < 1.0f, "loudness range, EBU 3342 case 1 (LU)", r.range);
+        auto c = sine (fs, 1000.0, -20.0, 20.0);
+        auto rc = analyseOffline (c.data(), c.data(), (int64_t) c.size(), fs);
+        check (rc.range >= 0.0f && rc.range < 0.2f, "loudness range of a steady tone (LU)", rc.range);
+    }
+
+    {
         // momentary / short-term on the real-time meter
         const double fs = 48000;
         LoudnessMeter m; m.prepare (fs, 60);
@@ -109,7 +123,8 @@ int main()
         check (r.ok && std::abs (r.refGainDb[0] + 5) < 1e-4 && std::abs (r.refGainDb[1] + 2) < 1e-4 && r.refGainDb[2] == 0 && r.mixGainDb == 0,
                "match B to A: refs turned down to the mix", r.refGainDb[0]);
         r = computeMatch (MatchMode::AToB, -14.0f, refs, 1, -14.0f);
-        check (r.ok && std::abs (r.mixGainDb - 2) < 1e-4, "match A to B: mix raised to the selected ref", r.mixGainDb);
+        check (r.ok && std::abs (r.mixGainDb - 2) < 1e-4 && std::abs (r.refGainDb[0] + 3) < 1e-4 && std::abs (r.refGainDb[1]) < 1e-4,
+               "match all to B: mix and other refs to the selected ref", r.mixGainDb);
         r = computeMatch (MatchMode::Target, -10.0f, refs, 0, -14.0f);
         check (r.ok && std::abs (r.mixGainDb + 4) < 1e-4 && std::abs (r.refGainDb[1] + 2) < 1e-4, "match to target -14", r.mixGainDb);
         r = computeMatch (MatchMode::Quietest, -10.0f, refs, 0, -14.0f);
@@ -131,6 +146,59 @@ int main()
         }
     }
 
+
+    {
+        // monitor modes (after the 10 ms glide)
+        auto run = [] (MonitorMode m, bool swap, float l, float r)
+        {
+            MonitorMatrix mm; mm.prepare (48000);
+            std::vector<float> L (2048, l), R (2048, r);
+            mm.process (L.data(), R.data(), 2048, m, swap);
+            return std::pair<float, float> { L.back(), R.back() };
+        };
+        auto o = run (MonitorMode::Mono, false, 1.0f, 0.0f);
+        check (std::abs (o.first - 0.5f) < 1e-5 && std::abs (o.second - 0.5f) < 1e-5, "monitor Mono: (L+R)/2 in both", o.first);
+        o = run (MonitorMode::Sides, false, 1.0f, 0.2f);
+        check (std::abs (o.first - 0.4f) < 1e-5 && std::abs (o.second - 0.4f) < 1e-5, "monitor Sides: (L-R)/2 in both", o.first);
+        o = run (MonitorMode::Sides, false, 0.7f, 0.7f);
+        check (std::abs (o.first) < 1e-6, "monitor Sides: mono content cancels", o.first);
+        o = run (MonitorMode::Left, false, 0.3f, 0.9f);
+        check (std::abs (o.first - 0.3f) < 1e-6 && std::abs (o.second - 0.3f) < 1e-6, "monitor L: left in both speakers", o.second);
+        o = run (MonitorMode::Right, false, 0.3f, 0.9f);
+        check (std::abs (o.first - 0.9f) < 1e-6 && std::abs (o.second - 0.9f) < 1e-6, "monitor R: right in both speakers", o.first);
+        o = run (MonitorMode::Stereo, true, 0.3f, 0.9f);
+        check (std::abs (o.first - 0.9f) < 1e-6 && std::abs (o.second - 0.3f) < 1e-6, "monitor Swap: L and R exchanged", o.first);
+        MonitorMatrix mm; mm.prepare (48000);
+        std::vector<float> L (100, 1.0f), R (100, 0.0f);
+        mm.process (L.data(), R.data(), 100, MonitorMode::Right, false);
+        check (L[0] > 0.95f && L[99] < 1.0f && L[99] > 0.0f, "monitor switch glides (no click)", L[99]);
+    }
+
+    {
+        // low-pass / high-pass filter types
+        ListenFilter lp; lp.prepare (48000); lp.setImmediate (1000, 2, 48, FilterType::LowPass);
+        const double lpPass = 20 * std::log10 (lp.magnitudeAt (100)), lpStop = 20 * std::log10 (lp.magnitudeAt (4000));
+        check (std::abs (lpPass) < 0.1 && lpStop < -40, "low-pass at 1 kHz passes 100 Hz, rejects 4 kHz", lpStop);
+        ListenFilter hp; hp.prepare (48000); hp.setImmediate (1000, 2, 48, FilterType::HighPass);
+        const double hpPass = 20 * std::log10 (hp.magnitudeAt (10000)), hpStop = 20 * std::log10 (hp.magnitudeAt (250));
+        check (std::abs (hpPass) < 0.1 && hpStop < -40, "high-pass at 1 kHz passes 10 kHz, rejects 250 Hz", hpStop);
+        const auto pr = passRange (FilterType::Band, 1000, 2);
+        check (std::abs (pr.lowHz - 500) < 1e-6 && std::abs (pr.highHz - 2000) < 1e-6, "band pass range 500 Hz - 2 kHz", pr.lowHz);
+    }
+
+    {
+        // bars / beats
+        auto b = secondsToBarsBeats (0.0, 120, 4, 4);
+        check (b.bar == 1 && b.beat == 1 && b.sixteenth == 1 && b.ms == 0.0, "1.1.1 at 0 s", b.bar);
+        b = secondsToBarsBeats (8.0 + 0.5 + 0.125, 120, 4, 4); // bar 5, beat 2, 16th 2 at 120 BPM
+        check (b.bar == 5 && b.beat == 2 && b.sixteenth == 2 && b.ms < 0.01, "8.625 s @ 120 BPM = 5.2.2", b.bar * 100 + b.beat * 10 + b.sixteenth);
+        refdeck::BarsBeats x { 17, 3, 4, 12.0 };
+        const double sec = barsBeatsToSeconds (x, 124, 4, 4);
+        b = secondsToBarsBeats (sec, 124, 4, 4);
+        check (b.bar == 17 && b.beat == 3 && b.sixteenth == 4 && std::abs (b.ms - 12.0) < 0.01, "bars/beats round trip 17.3.4 +12 ms @ 124", b.ms);
+        b = secondsToBarsBeats (3.0, 120, 6, 8); // 6/8: beat = eighth note, 6 per bar = 3 quarters = 1.5 s
+        check (b.bar == 3 && b.beat == 1, "6/8 bar length", b.bar);
+    }
     std::printf ("\n%s (%d failure%s)\n", failures ? "SELF-TEST FAILED" : "ALL TESTS PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

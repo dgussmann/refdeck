@@ -35,11 +35,16 @@ inline MatchResult computeMatch (MatchMode mode, float mixLufs, const std::vecto
             r.ok = true;
             break;
 
-        case MatchMode::AToB:
-            if (! mixKnown || selected < 0 || selected >= (int) refLufs.size() || ! known (refLufs[(size_t) selected])) return r;
-            r.mixGainDb = refLufs[(size_t) selected] - mixLufs;
+        case MatchMode::AToB: // match all (mix + every other reference) to the selected reference
+        {
+            if (selected < 0 || selected >= (int) refLufs.size() || ! known (refLufs[(size_t) selected])) return r;
+            const float b = refLufs[(size_t) selected];
+            if (mixKnown) r.mixGainDb = b - mixLufs;
+            for (size_t i = 0; i < refLufs.size(); ++i)
+                if (known (refLufs[i])) r.refGainDb[i] = b - refLufs[i];
             r.ok = true;
             break;
+        }
 
         case MatchMode::Target:
             for (size_t i = 0; i < refLufs.size(); ++i)

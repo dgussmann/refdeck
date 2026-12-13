@@ -4,7 +4,21 @@ namespace
 {
     const juce::Point<int> kSizes[] = { { 980, 620 }, { 1160, 720 }, { 1380, 850 }, { 1640, 1000 } };
     const juce::Point<int> kCompactSize { 760, 92 };
-    const float kTargets[] = { -8, -9, -10, -11, -12, -13, -14, -16, -18, -20, -23 };
+    struct Target { float lufs; const char* label; };
+    const Target kTargets[] = {
+        { -8,  "-8 LUFS  (club / very loud master)" },
+        { -9,  "-9 LUFS" },
+        { -10, "-10 LUFS" },
+        { -11, "-11 LUFS  (Spotify Loud setting)" },
+        { -12, "-12 LUFS" },
+        { -13, "-13 LUFS" },
+        { -14, "-14 LUFS  (Spotify, YouTube, Tidal, Amazon, SoundCloud)" },
+        { -15, "-15 LUFS  (Deezer)" },
+        { -16, "-16 LUFS  (Apple Music)" },
+        { -18, "-18 LUFS" },
+        { -23, "-23 LUFS  (EBU R128 broadcast)" },
+        { -24, "-24 LUFS  (ATSC A/85 US broadcast)" } };
+    const Page kPageOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::Correlation, Page::Dynamics, Page::Loudness };
     const float kNudges[] = { -50, -40, -30, -20, -10, -5, 0, 5, 10, 20, 30, 40, 50 };
 }
 
@@ -42,11 +56,19 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     syncHereBtn.setTooltip ("Line the reference's cue point up with Ableton's current position");
     syncHereBtn.onClick = [this] { proc.setSyncStartHere(); };
 
-    matchModeBox.addItemList ({ "Match B to A", "Match A to B", "Match to target LUFS", "Match to quietest" }, 1);
+    matchModeBox.addItemList ({ "All to A (your mix)", "All to B (selected ref)", "All to target", "All to quietest" }, 1);
+    matchModeBox.setTooltip ("What Match levels everything to: your mix, the selected reference, the target LUFS (Settings), or the quietest track");
+    updateMatchModeLabels();
     matchModeBox.setSelectedItemIndex (proc.matchMode.load(), juce::dontSendNotification);
     matchModeBox.onChange = [this] { proc.matchMode.store (matchModeBox.getSelectedItemIndex()); };
     matchBtn.setTooltip ("Level-match your mix and every reference by integrated loudness (play your mix for a while first)");
     matchBtn.onClick = [this] { doMatch(); };
+    matchBtn.setButtonText ("Match");
+    matchOnBtn.setClickingTogglesState (true);
+    matchOnBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.55f));
+    matchOnBtn.setTooltip ("Turn loudness matching on or off without losing the match. Switch it to hear the real level difference");
+    matchOnAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::matchOn, matchOnBtn);
+    addAndMakeVisible (matchOnBtn);
     clearMatchBtn.onClick = [this] { proc.clearMatch(); matchMessage.clear(); };
     resetMetersBtn.setTooltip ("Reset the loudness meters (integrated, true peak) and history");
     resetMetersBtn.onClick = [this] { proc.meterA.requestReset(); proc.meterB.requestReset(); analyserView.resetHistory(); };
@@ -60,17 +82,19 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
         addAndMakeVisible (c);
 
     // ---- analysis header ----
-    const char* pageNames[] = { "Spectrum", "Stereo", "Correlation", "Dynamics", "Loudness" };
-    for (int i = 0; i < 5; ++i)
+    const char* pageNames[] = { "Playback", "Spectrum", "Stereo", "Correlation", "Dynamics", "Loudness" };
+    for (int i = 0; i < 6; ++i)
     {
         auto* b = pageBtns.add (new juce::TextButton (pageNames[i]));
         b->setColour (juce::TextButton::buttonOnColourId, Theme::panelHi.brighter (0.35f));
-        b->onClick = [this, i] { setPage ((Page) i); saveUiState(); };
+        const Page pg = kPageOrder[i];
+        b->onClick = [this, pg] { setPage (pg); saveUiState(); };
         addAndMakeVisible (b);
     }
-    pageBtns[1]->setTooltip ("Stereo width per band: how much of each band is side (L-R) signal");
-    pageBtns[2]->setTooltip ("Phase correlation per band: +1 mono-compatible, 0 wide, below 0 phase problems");
-    pageBtns[3]->setTooltip ("Dynamics per band: peak-to-average level over the last 3 s");
+    pageBtns[0]->setTooltip ("Big stereo waveform, file details, monitor modes, named filter bands and the sync start position");
+    pageBtns[2]->setTooltip ("Stereo width per band: how much of each band is side (L-R) signal");
+    pageBtns[3]->setTooltip ("Phase correlation per band: +1 mono-compatible, 0 wide, below 0 phase problems");
+    pageBtns[4]->setTooltip ("Dynamics per band: peak-to-average level over the last 3 s");
 
     styleBox.addItemList ({ "Plot", "Octave", "1/3 octave", "Critical", "Multi-band" }, 1);
     styleBox.onChange = [this]
@@ -105,6 +129,8 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     // ---- main panels ----
     for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &trackList, &waveform, &meters, &filterBar, &loopBtn, &cueZeroBtn })
         addAndMakeVisible (c);
+    addChildComponent (playbackView);
+    playbackView.onFilterHold = [this] { filterBar.setHold (true); };
     matchInfo.toFront (false);
     loopBtn.setClickingTogglesState (true);
     loopBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.6f));
@@ -148,6 +174,7 @@ void RefDeckEditor::paint (juce::Graphics& g)
 {
     g.fillAll (Theme::bg);
     if (compact) return;
+    if (! showLogo) return;
     g.setColour (Theme::text); g.setFont (Theme::font (20.0f, true));
     g.drawText ("RefDeck", topBar.withWidth (110).withTrimmedLeft (12), juce::Justification::centredLeft);
 }
@@ -178,9 +205,10 @@ void RefDeckEditor::resized()
         row.removeFromRight (6);
         compactTrackBox.setBounds (row);
         auto row2 = r.reduced (0, 2);
-        matchModeBox.setBounds (row2.removeFromLeft (170)); row2.removeFromLeft (4);
-        matchBtn.setBounds (row2.removeFromLeft (120)); row2.removeFromLeft (4);
-        clearMatchBtn.setBounds (row2.removeFromLeft (56)); row2.removeFromLeft (6);
+        matchModeBox.setBounds (row2.removeFromLeft (190)); row2.removeFromLeft (4);
+        matchBtn.setBounds (row2.removeFromLeft (70)); row2.removeFromLeft (4);
+        matchOnBtn.setBounds (row2.removeFromLeft (96)); row2.removeFromLeft (4);
+        clearMatchBtn.setBounds (row2.removeFromLeft (52)); row2.removeFromLeft (6);
         compactReadout.setBounds (row2);
         return;
     }
@@ -191,22 +219,26 @@ void RefDeckEditor::resized()
     topBar = r.removeFromTop (bh + 16);
     {
         auto t = topBar.reduced (8, 8);
-        t.removeFromLeft (104);
+        showLogo = getWidth() >= 1100;
+        if (showLogo) t.removeFromLeft (104);
         aBtn.setBounds (t.removeFromLeft (bh + 22)); t.removeFromLeft (4);
         bBtn.setBounds (t.removeFromLeft (bh + 22)); t.removeFromLeft (6);
         prevBtn.setBounds (t.removeFromLeft (bh - 4)); t.removeFromLeft (2);
         nextBtn.setBounds (t.removeFromLeft (bh - 4)); t.removeFromLeft (12);
-        modeBox.setBounds (t.removeFromLeft (96)); t.removeFromLeft (4);
+        modeBox.setBounds (t.removeFromLeft (88)); t.removeFromLeft (4);
         playBtn.setBounds (t.removeFromLeft (60));
-        syncHereBtn.setBounds (playBtn.getBounds().withWidth (86));
-        t.removeFromLeft (playBtn.isVisible() ? 0 : 26);
-        t.removeFromLeft (14);
-        compactBtn.setBounds (t.removeFromRight (80)); t.removeFromRight (4);
-        settingsBtn.setBounds (t.removeFromRight (80)); t.removeFromRight (10);
-        resetMetersBtn.setBounds (t.removeFromRight (104)); t.removeFromRight (10);
-        matchModeBox.setBounds (t.removeFromLeft (166)); t.removeFromLeft (4);
-        matchBtn.setBounds (t.removeFromLeft (124)); t.removeFromLeft (4);
-        clearMatchBtn.setBounds (t.removeFromLeft (56));
+        syncHereBtn.setBounds (playBtn.getBounds().withWidth (80));
+        t.removeFromLeft (playBtn.isVisible() ? 0 : 20);
+        t.removeFromLeft (10);
+        compactBtn.setBounds (t.removeFromRight (76)); t.removeFromRight (4);
+        settingsBtn.setBounds (t.removeFromRight (76)); t.removeFromRight (8);
+        resetMetersBtn.setBounds (t.removeFromRight (getWidth() < 1100 ? 64 : 104)); t.removeFromRight (8);
+        resetMetersBtn.setButtonText (getWidth() < 1100 ? "Reset" : "Reset meters");
+        // match group: [mode] [Match] [Match ON/OFF] [Clear]
+        clearMatchBtn.setBounds (t.removeFromRight (52)); t.removeFromRight (4);
+        matchOnBtn.setBounds (t.removeFromRight (96)); t.removeFromRight (4);
+        matchBtn.setBounds (t.removeFromRight (70)); t.removeFromRight (4);
+        matchModeBox.setBounds (t.withWidth (juce::jlimit (110, 230, t.getWidth())));
         matchInfo.setBounds (trackList.getBounds().getX(), 0, 0, 0);
     }
 
@@ -236,7 +268,7 @@ void RefDeckEditor::resized()
         auto h = analysisHeader;
         auto row1 = h.removeFromTop (h.getHeight() / 2 - 2);
         h.removeFromTop (4);
-        const int pw = juce::jmin (110, row1.getWidth() / 5);
+        const int pw = juce::jmin (110, row1.getWidth() / 6);
         for (auto* b : pageBtns) { b->setBounds (row1.removeFromLeft (pw - 2)); row1.removeFromLeft (2); }
         auto row2 = h;
         showBBtn.setBounds (row2.removeFromRight (34)); row2.removeFromRight (2);
@@ -250,6 +282,10 @@ void RefDeckEditor::resized()
     }
     r.removeFromTop (4);
     analyserView.setBounds (r);
+
+    // the Playback page takes the graph, options row and waveform strip
+    const int top = pageBtns[0]->getBottom() + 4;
+    playbackView.setBounds (r.getX(), top, r.getWidth(), bottomStrip.getBottom() - top);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -258,12 +294,14 @@ void RefDeckEditor::timerCallback()
     analyser.update (proc, 1.0 / 30.0);
     if (! compact)
     {
-        analyserView.tick();
+        if (page == Page::Playback) playbackView.tick(); else analyserView.tick();
         meters.tick();
         waveform.tick();
         filterBar.tick();
     }
     updateABButtons();
+    matchOnBtn.setButtonText (proc.isMatchOn() ? "Match: ON" : "Match: OFF");
+    if (std::abs (shownTarget - proc.targetLufs.load()) > 0.01f) updateMatchModeLabels();
 
     const int n = proc.getNumTracks(), sel = proc.getSelectedIndex();
     if (n != lastNumTracks || sel != lastSelected)
@@ -283,9 +321,11 @@ void RefDeckEditor::timerCallback()
         if (matchMessage.isNotEmpty()) s = matchMessage;
         else
         {
-            const float ga = proc.getMatchGainA();
+            const float ga = proc.getStoredMatchGainA();
             float gb = 0; if (auto t = proc.getTrack (sel)) gb = t->matchGainDb.load();
-            if (std::abs (ga) > 0.01f || std::abs (gb) > 0.01f)
+            if ((std::abs (ga) > 0.01f || std::abs (gb) > 0.01f) && ! proc.isMatchOn())
+                s = "Matching OFF  (A " + Theme::formatDb (ga) + "  B " + Theme::formatDb (gb) + " dB stored)";
+            else if (std::abs (ga) > 0.01f || std::abs (gb) > 0.01f)
                 s = "Matched:  A " + Theme::formatDb (ga) + " dB   B " + Theme::formatDb (gb) + " dB";
             else
                 s = "Mix measured: " + Theme::formatLufs (proc.meterA.getIntegrated()) + " LUFS (" + Theme::formatTime (proc.meterA.getMeasuredSeconds()) + ")";
@@ -298,7 +338,7 @@ void RefDeckEditor::timerCallback()
         const bool b = proc.isMonitoringB();
         const auto& m = b ? proc.meterB : proc.meterA;
         float g = proc.getMatchGainA();
-        if (b) { g = 0; if (auto t = proc.getTrack (sel)) g = t->matchGainDb.load(); }
+        if (b) { g = 0; if (auto t = proc.getTrack (sel)) g = proc.getTrackMatch (*t); }
         const float st = m.shortTerm.load(), I = m.getIntegrated();
         compactReadout.setColour (juce::Label::textColourId, b ? Theme::streamB : Theme::streamA);
         compactReadout.setText ((b ? "B  " : "A  ") + juce::String ("S ") + Theme::formatLufs (st > -99 ? st + g : -100.0f)
@@ -353,10 +393,14 @@ void RefDeckEditor::setPage (Page p)
 {
     page = p;
     analyserView.page = p;
-    for (int i = 0; i < pageBtns.size(); ++i) pageBtns[i]->setToggleState (i == (int) p, juce::dontSendNotification);
-    const bool freqPage = p != Page::Loudness;
+    for (int i = 0; i < pageBtns.size(); ++i) pageBtns[i]->setToggleState (kPageOrder[i] == p, juce::dontSendNotification);
+    const bool pb = p == Page::Playback;
+    const bool freqPage = p != Page::Loudness && ! pb;
     for (auto* c : std::initializer_list<juce::Component*> { &styleBox, &layoutBox, &weightBox }) c->setVisible (freqPage && ! compact);
     rangeBox.setVisible (p == Page::Spectrum && ! compact);
+    for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &waveform, &loopBtn, &cueZeroBtn, &holdBox, &showABtn, &showBBtn })
+        c->setVisible (! pb && ! compact);
+    playbackView.setVisible (pb && ! compact);
     if (freqPage)
     {
         styleBox.setSelectedItemIndex (pageStyle[(int) p], juce::dontSendNotification);
@@ -364,6 +408,12 @@ void RefDeckEditor::setPage (Page p)
         weightBox.setEnabled (pageStyle[(int) p] == 0);
     }
     analyserView.repaint();
+}
+
+void RefDeckEditor::updateMatchModeLabels()
+{
+    shownTarget = proc.targetLufs.load();
+    matchModeBox.changeItemText (3, "All to target (" + juce::String (shownTarget, 0) + " LUFS)");
 }
 
 void RefDeckEditor::doMatch()
@@ -384,8 +434,7 @@ void RefDeckEditor::showSettingsMenu()
     m.addItem (1, "Revert to A when the plugin window closes", true, proc.revertToAOnClose.load());
     juce::PopupMenu targets;
     for (int i = 0; i < (int) std::size (kTargets); ++i)
-        targets.addItem (100 + i, juce::String (kTargets[i], 0) + " LUFS" + (i == 6 ? "  (streaming)" : i == 10 ? "  (EBU R128)" : ""),
-                         true, std::abs (proc.targetLufs.load() - kTargets[i]) < 0.01f);
+        targets.addItem (100 + i, kTargets[i].label, true, std::abs (proc.targetLufs.load() - kTargets[i].lufs) < 0.01f);
     m.addSubMenu ("Target loudness (" + juce::String (proc.targetLufs.load(), 0) + " LUFS)", targets);
     m.addSeparator();
     m.addSectionHeader ("Sync mode");
@@ -408,7 +457,13 @@ void RefDeckEditor::showSettingsMenu()
         if (r == 1) proc.revertToAOnClose.store (! proc.revertToAOnClose.load());
         if (r == 2) proc.setSyncStartHere();
         if (r == 3) proc.syncStartSec.store (0.0);
-        if (r >= 100 && r < 100 + (int) std::size (kTargets)) proc.targetLufs.store (kTargets[r - 100]);
+        if (r >= 100 && r < 100 + (int) std::size (kTargets))
+        {
+            proc.targetLufs.store (kTargets[r - 100].lufs);
+            updateMatchModeLabels();
+            // re-apply if already matching to the target, so the new target takes effect straight away
+            if (matchModeBox.getSelectedItemIndex() == (int) refdeck::MatchMode::Target && std::abs (proc.getStoredMatchGainA()) > 0.001f) doMatch();
+        }
         if (r >= 200 && r < 200 + (int) std::size (kNudges)) proc.nudgeMs.store (kNudges[r - 200]);
         if (r >= 300 && r < 304) { if (compact) setCompact (false); setUiSize (r - 300); }
     });
@@ -425,8 +480,8 @@ void RefDeckEditor::setCompact (bool c)
 {
     compact = c;
     compactBtn.setButtonText (c ? "Expand" : "Compact");
-    for (auto* comp : std::initializer_list<juce::Component*> { &analyserView, &trackList, &waveform, &meters, &filterBar, &loopBtn, &cueZeroBtn,
-                                                                 &modeBox, &settingsBtn, &resetMetersBtn, &matchInfo, &showABtn, &showBBtn })
+    for (auto* comp : std::initializer_list<juce::Component*> { &trackList, &meters, &filterBar,
+                                                                 &modeBox, &settingsBtn, &resetMetersBtn, &matchInfo })
         comp->setVisible (! c);
     for (auto* b : pageBtns) b->setVisible (! c);
     compactTrackBox.setVisible (c);
@@ -469,5 +524,5 @@ void RefDeckEditor::loadUiState()
     showBBtn.setToggleState (u.getProperty ("showB", true), juce::sendNotificationSync);
     uiSize = juce::jlimit (0, 3, (int) u.getProperty ("uiSize", 1));
     compact = u.getProperty ("compact", false);
-    setPage ((Page) juce::jlimit (0, 4, (int) u.getProperty ("page", 0)));
+    setPage ((Page) juce::jlimit (0, 5, (int) u.getProperty ("page", 0)));
 }

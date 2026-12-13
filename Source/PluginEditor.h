@@ -7,6 +7,7 @@
 #include "UI/TrackList.h"
 #include "UI/WaveformView.h"
 #include "UI/Panels.h"
+#include "UI/PlaybackView.h"
 
 class RefDeckEditor : public juce::AudioProcessorEditor,
                       public juce::FileDragAndDropTarget,
@@ -53,6 +54,8 @@ private:
     juce::TextButton playBtn { "Play" }, syncHereBtn { "Sync here" }, prevBtn { "<" }, nextBtn { ">" };
     juce::ComboBox matchModeBox;
     juce::TextButton matchBtn { "Match loudness" }, clearMatchBtn { "Clear" }, resetMetersBtn { "Reset meters" };
+    juce::TextButton matchOnBtn { "Match: ON" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchOnAtt;
     juce::TextButton settingsBtn { "Settings" }, compactBtn { "Compact" };
     juce::Label matchInfo;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> modeAtt;
@@ -72,14 +75,17 @@ private:
     WaveformView waveform { proc };
     MeterPanel meters { proc };
     FilterBar filterBar { proc, analyserView };
+    PlaybackView playbackView { proc };
     juce::TextButton loopBtn { "Loop" }, cueZeroBtn { "Cue to start" };
 
     Page page = Page::Spectrum;
     int pageStyle[4] = { 0, 2, 1, 4 };   // style per frequency page (Plot, 1/3 oct, Octave, Multi-band)
     int uiSize = 1;
-    bool compact = false, dragHover = false, loadingUi = false;
+    bool compact = false, dragHover = false, loadingUi = false, showLogo = true;
     int lastNumTracks = -1, lastSelected = -2;
     juce::String matchMessage;
+    float shownTarget = 0.0f;
+    void updateMatchModeLabels();
     juce::Rectangle<int> topBar, analysisHeader, bottomStrip;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RefDeckEditor)

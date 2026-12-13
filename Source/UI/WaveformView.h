@@ -13,6 +13,7 @@ public:
     explicit WaveformView (RefDeckProcessor& p) : proc (p) {}
 
     std::function<void()> onChange;
+    bool stereo = false;  // draw left and right as separate lanes (Playback page)
 
     void tick() { repaint(); }
 
@@ -43,19 +44,42 @@ public:
         }
 
         // waveform
-        const int n = (int) t->thumbMin.size();
-        const float midY = inner.getCentreY(), halfH = inner.getHeight() * 0.5f;
-        g.setColour (Theme::streamB.withAlpha (0.75f));
-        for (int px = 0; px < (int) inner.getWidth(); ++px)
+        auto drawLane = [&] (juce::Rectangle<float> lane, const std::vector<float>& tmin, const std::vector<float>& tmax)
         {
-            const double t0 = viewStart + viewLen * px / inner.getWidth(), t1 = viewStart + viewLen * (px + 1) / inner.getWidth();
-            int i0 = (int) (t0 / len * n), i1 = std::max (i0 + 1, (int) (t1 / len * n));
-            i0 = juce::jlimit (0, n - 1, i0); i1 = juce::jlimit (1, n, i1);
-            float lo = 0, hi = 0;
-            for (int i = i0; i < i1; ++i) { lo = std::min (lo, t->thumbMin[(size_t) i]); hi = std::max (hi, t->thumbMax[(size_t) i]); }
-            const float x = inner.getX() + px;
-            g.drawVerticalLine ((int) x, midY - hi * halfH, midY - lo * halfH + 1);
+            const int n = (int) tmin.size();
+            if (n == 0) return;
+            const float midY = lane.getCentreY(), halfH = lane.getHeight() * 0.5f;
+            g.setColour (Theme::streamB.withAlpha (0.75f));
+            for (int px = 0; px < (int) lane.getWidth(); ++px)
+            {
+                const double t0 = viewStart + viewLen * px / lane.getWidth(), t1 = viewStart + viewLen * (px + 1) / lane.getWidth();
+                int i0 = (int) (t0 / len * n), i1 = std::max (i0 + 1, (int) (t1 / len * n));
+                i0 = juce::jlimit (0, n - 1, i0); i1 = juce::jlimit (1, n, i1);
+                float lo = 0, hi = 0;
+                for (int i = i0; i < i1; ++i) { lo = std::min (lo, tmin[(size_t) i]); hi = std::max (hi, tmax[(size_t) i]); }
+                g.drawVerticalLine ((int) (lane.getX() + px), midY - hi * halfH, midY - lo * halfH + 1);
+            }
+            g.setColour (Theme::grid);
+            g.drawHorizontalLine ((int) midY, lane.getX(), lane.getRight());
+        };
+        if (stereo && ! t->thumbLMin.empty())
+        {
+            auto lanes = inner.reduced (0, 4);
+            auto top = lanes.removeFromTop (lanes.getHeight() * 0.5f - 3);
+            lanes.removeFromTop (6);
+            drawLane (top, t->thumbLMin, t->thumbLMax);
+            drawLane (lanes, t->thumbRMin, t->thumbRMax);
+            g.setColour (Theme::bg.withAlpha (0.8f));
+            g.setFont (Theme::font (12.0f, true));
+            for (auto [lane, name] : { std::pair<juce::Rectangle<float>, const char*> { top, "L" }, { lanes, "R" } })
+            {
+                auto tag = juce::Rectangle<float> (lane.getX() + 4, lane.getY() + 4, 18, 16);
+                g.setColour (Theme::bg.withAlpha (0.85f)); g.fillRoundedRectangle (tag, 3);
+                g.setColour (Theme::text); g.drawText (name, tag, juce::Justification::centred);
+            }
         }
+        else
+            drawLane (inner, t->thumbMin, t->thumbMax);
 
         // cue
         const float cx = xForTime (t->cueSec.load(), inner);

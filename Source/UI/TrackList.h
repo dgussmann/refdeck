@@ -50,7 +50,7 @@ public:
             {
                 info = Theme::formatLufs (t.lufs.load()) + " LUFS   " + Theme::formatDb (t.truePeak.load()) + " dBTP   " + Theme::formatTime (t.lengthSec.load());
                 const float m = t.matchGainDb.load();
-                if (std::abs (m) > 0.01f) info << "   match " << Theme::formatDb (m);
+                if (std::abs (m) > 0.01f) info << "   match " << Theme::formatDb (m) << (proc.isMatchOn() ? "" : " (off)");
                 g.setColour (Theme::textDim);
             }
             g.drawText (info, r, juce::Justification::topLeft, true);
