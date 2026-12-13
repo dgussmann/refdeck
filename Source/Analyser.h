@@ -18,7 +18,9 @@ public:
         std::vector<float> dynamicsDb;   // peak-to-average per band
         std::vector<float> balance;      // -1 left .. +1 right
         std::vector<float> widthPeak;    // held maximum width (outer envelope on the Stereo Image page)
+        std::vector<float> corrMin, corrMax;  // held range of the correlation per band (Correlation page)
         float totalBalance = 0.0f, totalWidth = 0.0f; // whole signal, 20 Hz - 20 kHz
+        float totalCorrelation = 1.0f, totalCorrMin = 1.0f, totalCorrMax = 1.0f;
         bool active = false;             // got audio recently
     };
 
@@ -54,11 +56,21 @@ public:
             binsForRate = sr;
             binRanges = refdeck::mapBandsToBins (bands, sr / kSize, kSize / 2);
         }
+        tickHz = 1.0 / std::max (1.0e-3, tickSeconds);
+        historyRunning = p.isHostPlaying() || p.refRunning.load();
         update (p.fifoA, streams[0], sr, tickSeconds);
         update (p.fifoB, streams[1], sr, tickSeconds);
     }
 
     const StreamResult& result (int stream) const { return streams[stream].res; }
+
+    // Full-band correlation over time (one value per tick, ~30 Hz, up to 10 minutes). kGap marks silence.
+    static constexpr float kGap = -9.0f;
+    static constexpr int kHistoryLen = 30 * 600;
+    struct History { std::vector<float> v = std::vector<float> (kHistoryLen, kGap); int pos = 0, count = 0; };
+    const History& correlationHistory (int stream) const { return streams[stream].corrHist; }
+    double tickRate() const { return tickHz; }
+    void resetHistory() { for (auto& s : streams) s.corrHist = History(); }
 
 private:
     struct Stream
@@ -68,6 +80,7 @@ private:
         int silentTicks = 1000;
         StreamResult res;
         std::vector<std::vector<float>> dynHist; // [band][frame] band power (linear)
+        History corrHist;
         int dynPos = 0, dynFilled = 0;
         void reset (size_t nb)
         {
@@ -77,6 +90,8 @@ private:
             res.dynamicsDb.assign (nb, 0.0f);
             res.balance.assign (nb, 0.0f);
             res.widthPeak.assign (nb, 0.0f);
+            res.corrMin.assign (nb, 1.0f);
+            res.corrMax.assign (nb, 1.0f);
             dynHist.assign (nb, std::vector<float> (kDynFrames, 0.0f));
             dynPos = 0; dynFilled = 0;
         }
@@ -98,7 +113,19 @@ private:
                 s.writePos = (s.writePos + 1) % kSize;
             }
         }
-        if (got == 0) { if (++s.silentTicks > 15) s.res.active = false; return; }
+        auto pushHistory = [&s] (float v)
+        {
+            s.corrHist.v[(size_t) s.corrHist.pos] = v;
+            s.corrHist.pos = (s.corrHist.pos + 1) % kHistoryLen;
+            s.corrHist.count = std::min (s.corrHist.count + 1, kHistoryLen);
+        };
+        if (got == 0)
+        {
+            if (++s.silentTicks > 15) s.res.active = false;
+            // brief pauses between audio blocks hold the last value; a real stop shows as a gap
+            if (historyRunning) pushHistory (s.res.active ? s.res.totalCorrelation : kGap);
+            return;
+        }
         s.silentTicks = 0;
         s.res.active = true;
 
@@ -139,6 +166,11 @@ private:
             const auto st = refdeck::bandStats (frame, all, false);
             s.res.totalBalance += ((float) st.balance - s.res.totalBalance) * a;
             s.res.totalWidth += ((float) st.width - s.res.totalWidth) * a;
+            const float c = (float) st.correlation;
+            s.res.totalCorrelation += (c - s.res.totalCorrelation) * a;
+            const float avg = s.res.totalCorrelation;
+            s.res.totalCorrMax = std::max (c, avg + (s.res.totalCorrMax - avg) * envDecay);
+            s.res.totalCorrMin = std::min (c, avg + (s.res.totalCorrMin - avg) * envDecay);
         }
         for (size_t b = 0; b < bands.size(); ++b)
         {
@@ -151,9 +183,14 @@ private:
             s.res.correlation[b] += ((float) st.correlation - s.res.correlation[b]) * a;
             s.res.balance[b] += ((float) st.balance - s.res.balance[b]) * a;
             s.res.widthPeak[b] = std::max (s.res.width[b], s.res.widthPeak[b] * envDecay);
+            // correlation range: jumps out to new extremes, relaxes back towards the average over the hold time
+            const float c = (float) st.correlation, avg = s.res.correlation[b];
+            s.res.corrMax[b] = std::max (c, avg + (s.res.corrMax[b] - avg) * envDecay);
+            s.res.corrMin[b] = std::min (c, avg + (s.res.corrMin[b] - avg) * envDecay);
 
             s.dynHist[b][(size_t) s.dynPos] = (float) st.midPower;
         }
+        pushHistory (s.res.totalCorrelation);
         s.dynPos = (s.dynPos + 1) % kDynFrames;
         s.dynFilled = std::min (s.dynFilled + 1, kDynFrames);
         for (size_t b = 0; b < bands.size(); ++b)
@@ -174,5 +211,7 @@ private:
     std::vector<refdeck::BinRange> binRanges;
     double binsForRate = -1.0;
     float holdSeconds = 0.6f, weighting = 3.0f, envHoldSeconds = 2.0f;
+    double tickHz = 30.0;
+    bool historyRunning = false;
     Stream streams[2];
 };

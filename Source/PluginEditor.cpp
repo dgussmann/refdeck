@@ -23,6 +23,7 @@ namespace
     const float kEnvHolds[] = { 0.5f, 1.0f, 2.0f, 5.0f, 10.0f };
     const double kZoomLo[] = { 20, 30, 50, 100, 200, 500, 1000 };
     const double kZoomHi[] = { 20000, 16000, 10000, 5000, 2000, 1000, 500 };
+    const double kHistWindows[] = { 0, 10, 30, 60, 180, 600 };
     const float kNudges[] = { -50, -40, -30, -20, -10, -5, 0, 5, 10, 20, 30, 40, 50 };
 }
 
@@ -75,7 +76,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     addAndMakeVisible (matchOnBtn);
     clearMatchBtn.onClick = [this] { proc.clearMatch(); matchMessage.clear(); };
     resetMetersBtn.setTooltip ("Reset the loudness meters (integrated, true peak) and history");
-    resetMetersBtn.onClick = [this] { proc.meterA.requestReset(); proc.meterB.requestReset(); analyserView.resetHistory(); };
+    resetMetersBtn.onClick = [this] { proc.meterA.requestReset(); proc.meterB.requestReset(); analyserView.resetHistory(); analyser.resetHistory(); };
     settingsBtn.onClick = [this] { showSettingsMenu(); };
     compactBtn.onClick = [this] { setCompact (! compact); };
     matchInfo.setFont (Theme::font (12.0f));
@@ -122,6 +123,19 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     zoomLoBox.onChange = applyZoom;
     zoomHiBox.onChange = applyZoom;
     for (auto* c : std::initializer_list<juce::Component*> { &imgRangeBox, &envHoldBox, &zoomLoBox, &zoomHiBox }) addChildComponent (c);
+
+    corrViewBox.addItemList ({ "Meters", "History" }, 1);
+    corrViewBox.setTooltip ("Meters: correlation across frequency.  History: full-band correlation over time");
+    corrViewBox.onChange = [this] { analyserView.corrHistory = corrViewBox.getSelectedItemIndex() == 1; setPage (page); saveUiState(); };
+    histWindowBox.addItemList ({ "Fit all", "10 s", "30 s", "1 min", "3 min", "10 min" }, 1);
+    histWindowBox.setTooltip ("History window. Fit all shows everything since the last reset (up to 10 minutes)");
+    histWindowBox.onChange = [this] { analyserView.historySeconds = kHistWindows[juce::jmax (0, histWindowBox.getSelectedItemIndex())]; saveUiState(); };
+    corrRangeBtn.setClickingTogglesState (true);
+    corrRangeBtn.setToggleState (true, juce::dontSendNotification);
+    corrRangeBtn.setColour (juce::TextButton::buttonOnColourId, Theme::panelHi.brighter (0.35f));
+    corrRangeBtn.setTooltip ("Show the held lowest/highest correlation per band (red below 0 = out of phase moments)");
+    corrRangeBtn.onClick = [this] { analyserView.corrShowRange = corrRangeBtn.getToggleState(); saveUiState(); };
+    for (auto* c : std::initializer_list<juce::Component*> { &corrViewBox, &histWindowBox, &corrRangeBtn }) addChildComponent (c);
 
     styleBox.addItemList ({ "Plot", "Octave", "1/3 octave", "Critical", "Multi-band" }, 1);
     styleBox.onChange = [this]
@@ -302,8 +316,8 @@ void RefDeckEditor::resized()
         showABtn.setBounds (row2.removeFromRight (34)); row2.removeFromRight (8);
         // lay out whichever option boxes this page shows, left to right
         juce::Array<juce::Component*> boxes;
-        for (auto* c : std::initializer_list<juce::Component*> { &styleBox, &layoutBox, &rangeBox, &imgRangeBox, &holdBox, &envHoldBox,
-                                                                 &zoomLoBox, &zoomHiBox, &weightBox })
+        for (auto* c : std::initializer_list<juce::Component*> { &corrViewBox, &styleBox, &layoutBox, &rangeBox, &imgRangeBox, &corrRangeBtn, &holdBox, &envHoldBox,
+                                                                 &zoomLoBox, &zoomHiBox, &histWindowBox, &weightBox })
             if (c->isVisible()) boxes.add (c);
         const int w = boxes.isEmpty() ? 0 : juce::jmin (130, row2.getWidth() / boxes.size());
         for (auto* c : boxes) c->setBounds (row2.removeFromLeft (w).reduced (1, 0));
@@ -422,12 +436,21 @@ void RefDeckEditor::setPage (Page p)
     for (int i = 0; i < pageBtns.size(); ++i) pageBtns[i]->setToggleState (kPageOrder[i] == p, juce::dontSendNotification);
     const bool pb = p == Page::Playback;
     const bool img = p == Page::StereoImage;
+    const bool corr = p == Page::Correlation;
+    const bool hist = corr && analyserView.corrHistory;
     const bool freqPage = p != Page::Loudness && ! pb;
-    for (auto* c : std::initializer_list<juce::Component*> { &styleBox, &layoutBox }) c->setVisible (freqPage && ! compact);
-    weightBox.setVisible (freqPage && ! img && ! compact);
-    rangeBox.setVisible (p == Page::Spectrum && ! compact);
-    for (auto* c : std::initializer_list<juce::Component*> { &imgRangeBox, &envHoldBox, &zoomLoBox, &zoomHiBox }) c->setVisible (img && ! compact);
-    holdBox.setTooltip (img ? "Average: how smoothly the balance line and spread follow the music" : "Meter hold / averaging time");
+    const bool full = ! compact;
+    styleBox.setVisible (freqPage && ! hist && full);
+    layoutBox.setVisible (freqPage && full);
+    weightBox.setVisible (freqPage && ! img && ! corr && full);
+    rangeBox.setVisible (p == Page::Spectrum && full);
+    imgRangeBox.setVisible (img && full);
+    envHoldBox.setVisible ((img || (corr && ! hist)) && full);
+    for (auto* c : std::initializer_list<juce::Component*> { &zoomLoBox, &zoomHiBox }) c->setVisible ((img || (corr && ! hist)) && full);
+    corrViewBox.setVisible (corr && full);
+    corrRangeBtn.setVisible (corr && ! hist && full);
+    histWindowBox.setVisible (hist && full);
+    holdBox.setTooltip (img || corr ? "Average: how smoothly the lines follow the music" : "Meter hold / averaging time");
     for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &waveform, &loopBtn, &cueZeroBtn, &holdBox, &showABtn, &showBBtn })
         c->setVisible (! pb && ! compact);
     playbackView.setVisible (pb && ! compact);
@@ -543,6 +566,9 @@ void RefDeckEditor::saveUiState()
     u.setProperty ("envHold", envHoldBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("zoomLo", zoomLoBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("zoomHi", zoomHiBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("corrView", corrViewBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("histWindow", histWindowBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("corrRange", corrRangeBtn.getToggleState(), nullptr);
     u.setProperty ("uiSize", uiSize, nullptr);
     u.setProperty ("compact", compact, nullptr);
 }
@@ -557,6 +583,9 @@ void RefDeckEditor::loadUiState()
     envHoldBox.setSelectedItemIndex (u.getProperty ("envHold", 2), juce::sendNotificationSync);
     zoomLoBox.setSelectedItemIndex (u.getProperty ("zoomLo", 0), juce::sendNotificationSync);
     zoomHiBox.setSelectedItemIndex (u.getProperty ("zoomHi", 0), juce::sendNotificationSync);
+    corrViewBox.setSelectedItemIndex (u.getProperty ("corrView", 0), juce::sendNotificationSync);
+    histWindowBox.setSelectedItemIndex (u.getProperty ("histWindow", 0), juce::sendNotificationSync);
+    corrRangeBtn.setToggleState (u.getProperty ("corrRange", true), juce::sendNotificationSync);
     layoutBox.setSelectedItemIndex (u.getProperty ("layout", 2), juce::sendNotificationSync);
     rangeBox.setSelectedItemIndex (u.getProperty ("range", 2), juce::sendNotificationSync);
     holdBox.setSelectedItemIndex (u.getProperty ("hold", 2), juce::sendNotificationSync);

@@ -47,6 +47,10 @@ public:
     // Stereo Image page
     float imageRange = 1.0f;            // horizontal zoom: 1 = full left/right, 0.25 = +-25 %
     double zoomLoHz = 20.0, zoomHiHz = 20000.0;
+    // Correlation page
+    bool corrShowRange = true;   // min/max envelope
+    bool corrHistory = false;    // full-band correlation over time instead of across frequency
+    double historySeconds = 0.0; // 0 = fit everything recorded (up to 10 min)
 
     // called by the editor at ~30 Hz
     void tick()
@@ -65,6 +69,7 @@ public:
         g.fillAll (Theme::panel);
         if (page == Page::Loudness) { paintLoudness (g); return; }
         if (page == Page::StereoImage) { paintImage (g); return; }
+        if (page == Page::Correlation && corrHistory) { paintCorrHistory (g); return; }
 
         auto areas = graphAreas();
         for (size_t i = 0; i < areas.size(); ++i)
@@ -83,6 +88,7 @@ public:
                             r.reduced (8, 4).removeFromTop (18), juce::Justification::topLeft);
             }
             paintFilter (g, r);
+            if (page == Page::Correlation) paintCorrMeters (g, r, areas[i].streams);
         }
         paintCrosshair (g, areas);
 
@@ -101,7 +107,7 @@ public:
 
     void mouseDown (const juce::MouseEvent& e) override
     {
-        if (page == Page::Loudness || ! e.mods.isLeftButtonDown()) return;
+        if (page == Page::Loudness || (page == Page::Correlation && corrHistory) || ! e.mods.isLeftButtonDown()) return;
         auto r = areaAt (e.position);
         if (r.isEmpty()) return;
         dragging = true;
@@ -126,7 +132,7 @@ public:
 
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
     {
-        if (page == Page::Loudness) return;
+        if (page == Page::Loudness || (page == Page::Correlation && corrHistory)) return;
         const float cur = proc.apvts.getRawParameterValue (ParamIDs::filterWidth)->load();
         const float delta = (std::abs (w.deltaY) > 0.0f ? w.deltaY : w.deltaX) * (w.isReversed ? -1.0f : 1.0f);
         setParamPlain (proc.apvts, ParamIDs::filterWidth, juce::jlimit (1.0f, 10.0f, cur + delta * 2.0f));
@@ -153,6 +159,8 @@ private:
     {
         auto r = page == Page::StereoImage
                    ? getLocalBounds().toFloat().reduced (12, 8).withTrimmedRight (34).withTrimmedBottom (46) // freq labels right, balance meter below
+                   : page == Page::Correlation && ! corrHistory
+                   ? getLocalBounds().toFloat().reduced (36, 10).withTrimmedBottom (14).withTrimmedRight (6)   // full-band meter at the right
                    : getLocalBounds().toFloat().reduced (36, 10).withTrimmedBottom (14).withTrimmedRight (-24);
         std::vector<int> visible;
         if (showA) visible.push_back (0);
@@ -161,7 +169,7 @@ private:
             return { { r, { proc.isMonitoringB() ? 1 : 0 } } };
         if (layout == Layout::Dual)
         {
-            const float gap = page == Page::StereoImage ? 46.0f : 12.0f;
+            const float gap = page == Page::StereoImage ? 46.0f : page == Page::Correlation && ! corrHistory ? 50.0f : 12.0f;
             auto left = r.removeFromLeft (r.getWidth() * 0.5f - gap * 0.5f);
             r.removeFromLeft (gap);
             return { { left, { 0 } }, { r, { 1 } } };
@@ -400,14 +408,18 @@ private:
         }
     }
 
-    static float xForFreq (double f, juce::Rectangle<float> r)
+    // horizontal frequency axis; the Correlation page follows the Lo/Hi zoom
+    double axisLo() const { return page == Page::Correlation ? zoomLoHz : 20.0; }
+    double axisHi() const { return page == Page::Correlation ? zoomHiHz : 20000.0; }
+    float xForFreq (double f, juce::Rectangle<float> r) const
     {
-        return r.getX() + r.getWidth() * (float) (std::log (juce::jlimit (20.0, 20000.0, f) / 20.0) / std::log (1000.0));
+        const double lo = axisLo(), hi = axisHi();
+        return r.getX() + r.getWidth() * (float) (std::log (juce::jlimit (lo, hi, f) / lo) / std::log (hi / lo));
     }
-    static double freqForX (float x, juce::Rectangle<float> r)
+    double freqForX (float x, juce::Rectangle<float> r) const
     {
         const double t = juce::jlimit (0.0, 1.0, (double) ((x - r.getX()) / r.getWidth()));
-        return 20.0 * std::pow (1000.0, t);
+        return axisLo() * std::pow (axisHi() / axisLo(), t);
     }
 
     // value range of the current page
@@ -447,7 +459,7 @@ private:
         {
             case Page::Spectrum:    return juce::String (v, 1) + " dB";
             case Page::Stereo:      return juce::String (v, 0) + "% side";
-            case Page::Correlation: return (v >= 0 ? "+" : "") + juce::String (v, 2);
+            case Page::Correlation: return (v >= 0 ? "+" : "") + juce::String (v, 2) + (v < 0 ? "  out of phase" : "");
             case Page::Dynamics:    return juce::String (v, 1) + " dB";
             case Page::Loudness:
             case Page::Playback:
@@ -467,8 +479,11 @@ private:
         g.setColour (Theme::bg);
         g.fillRect (r);
         g.setFont (Theme::font (11.0f));
-        for (double f : { 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0 })
+        const bool zoomed = axisHi() / axisLo() < 200.0;
+        for (double f : { 20.0, 30.0, 50.0, 70.0, 100.0, 200.0, 300.0, 500.0, 700.0, 1000.0, 2000.0, 3000.0, 5000.0, 7000.0, 10000.0, 20000.0 })
         {
+            const bool minor = f == 30.0 || f == 70.0 || f == 300.0 || f == 700.0 || f == 3000.0 || f == 7000.0;
+            if ((minor && ! zoomed) || f < axisLo() - 1e-6 || f > axisHi() + 1e-6) continue;
             const float x = xForFreq (f, r);
             g.setColour (Theme::grid);
             g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
@@ -501,6 +516,7 @@ private:
         const float baseV = page == Page::Correlation ? 0.0f : lo;
         const float baseY = yFor (baseV, r);
         const float alpha = res.active ? 1.0f : 0.35f;
+        if (page == Page::Correlation) { paintCorrStream (g, r, s, layered); return; }
 
         g.saveState();
         g.reduceClipRegion (r.toNearestInt());
@@ -543,6 +559,181 @@ private:
             }
         }
         g.restoreState();
+    }
+
+    // ---- Correlation: held min/max range (stream colour above 0, red below), average line, red where negative ----
+    void paintCorrStream (juce::Graphics& g, juce::Rectangle<float> r, int s, bool layered)
+    {
+        const auto& res = analyser.result (s);
+        const auto& bands = analyser.getBands();
+        if (res.corrMin.size() != bands.size() || bands.empty()) return;
+        const auto col = colourFor (s);
+        const float act = res.active ? 1.0f : 0.35f;
+        const float zeroY = yFor (0.0f, r);
+        auto inZoom = [this] (const refdeck::Band& b) { return b.hi >= axisLo() && b.lo <= axisHi(); };
+
+        g.saveState();
+        g.reduceClipRegion (r.toNearestInt());
+        auto aboveZero = r.withBottom (zeroY), belowZero = r.withTop (zeroY);
+
+        if (analyser.getStyle() == refdeck::GraphStyle::Plot)
+        {
+            if (corrShowRange)
+            {
+                juce::Path env; bool started = false;
+                std::vector<juce::Point<float>> lower;
+                for (size_t b = 0; b < bands.size(); ++b)
+                {
+                    if (! inZoom (bands[b])) continue;
+                    const float x = xForFreq (bands[b].centre, r);
+                    const juce::Point<float> top (x, yFor (res.corrMax[b], r));
+                    if (! started) { env.startNewSubPath (top); started = true; } else env.lineTo (top);
+                    lower.push_back ({ x, yFor (res.corrMin[b], r) });
+                }
+                for (auto it = lower.rbegin(); it != lower.rend(); ++it) env.lineTo (*it);
+                env.closeSubPath();
+                const float fa = (layered ? 0.22f : 0.40f) * act;
+                { g.saveState(); g.reduceClipRegion (aboveZero.toNearestInt());
+                  g.setGradientFill (juce::ColourGradient (col.withAlpha (fa), 0, r.getY(), col.withAlpha (fa * 0.35f), 0, zeroY, false));
+                  g.fillPath (env); g.restoreState(); }
+                { g.saveState(); g.reduceClipRegion (belowZero.toNearestInt());
+                  g.setGradientFill (juce::ColourGradient (Theme::warn.withAlpha (fa * 0.35f), 0, zeroY, Theme::warn.withAlpha (fa), 0, r.getBottom(), false));
+                  g.fillPath (env); g.restoreState(); }
+            }
+            juce::Path line; bool started = false;
+            for (size_t b = 0; b < bands.size(); ++b)
+            {
+                if (! inZoom (bands[b])) continue;
+                const juce::Point<float> p (xForFreq (bands[b].centre, r), yFor (res.correlation[b], r));
+                if (! started) { line.startNewSubPath (p); started = true; } else line.lineTo (p);
+            }
+            { g.saveState(); g.reduceClipRegion (aboveZero.expanded (0, 1).toNearestInt());
+              g.setColour (col.brighter (0.35f).withAlpha (act)); g.strokePath (line, juce::PathStrokeType (1.7f)); g.restoreState(); }
+            { g.saveState(); g.reduceClipRegion (belowZero.toNearestInt());
+              g.setColour (Theme::warn.brighter (0.2f).withAlpha (act)); g.strokePath (line, juce::PathStrokeType (1.9f)); g.restoreState(); }
+        }
+        else
+        {
+            for (size_t b = 0; b < bands.size(); ++b)
+            {
+                if (! inZoom (bands[b])) continue;
+                float x0 = xForFreq (bands[b].lo, r) + 1, x1 = xForFreq (bands[b].hi, r) - 1;
+                if (layered) { const float mid = 0.5f * (x0 + x1); if (s == 0) x1 = mid; else x0 = mid; }
+                if (corrShowRange)
+                {
+                    const float yMax = yFor (res.corrMax[b], r), yMin = yFor (res.corrMin[b], r);
+                    g.setColour (col.withAlpha (0.22f * act));
+                    if (yMax < zeroY) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (x0, yMax, x1, std::min (zeroY, yMin)));
+                    g.setColour (Theme::warn.withAlpha (0.30f * act));
+                    if (yMin > zeroY) g.fillRect (juce::Rectangle<float>::leftTopRightBottom (x0, std::max (zeroY, yMax), x1, yMin));
+                }
+                const float v = res.correlation[b], y = yFor (v, r);
+                const auto barCol = v < 0 ? Theme::warn : col;
+                g.setColour (barCol.withAlpha (0.55f * act));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (x0, std::min (y, zeroY), x1, std::max (y, zeroY)));
+                g.setColour (barCol.withAlpha (act));
+                g.drawHorizontalLine ((int) y, x0, x1);
+            }
+        }
+        g.restoreState();
+    }
+
+    // Full-band correlation meter(s) at the right edge of a graph area
+    void paintCorrMeters (juce::Graphics& g, juce::Rectangle<float> r, const std::vector<int>& streams)
+    {
+        auto strip = juce::Rectangle<float> (r.getRight() + 6, r.getY(), 26, r.getHeight());
+        g.setColour (Theme::bg);
+        g.fillRoundedRectangle (strip, 3);
+        const float zeroY = yFor (0.0f, r);
+        const float w = (strip.getWidth() - 4) / (float) std::max<size_t> (1, streams.size());
+        for (size_t k = 0; k < streams.size(); ++k)
+        {
+            const auto& res = analyser.result (streams[k]);
+            auto bar = juce::Rectangle<float> (strip.getX() + 2 + w * (float) k, strip.getY(), w - 1, strip.getHeight());
+            const float act = res.active ? 1.0f : 0.35f;
+            if (corrShowRange)
+            {
+                g.setColour (Theme::text.withAlpha (0.18f * act));
+                g.fillRect (bar.withTop (yFor (res.totalCorrMax, r)).withBottom (yFor (res.totalCorrMin, r)));
+            }
+            const float v = res.totalCorrelation, y = yFor (v, r);
+            g.setColour ((v < 0 ? Theme::warn : colourFor (streams[k])).withAlpha (0.85f * act));
+            g.fillRect (bar.withTop (std::min (y, zeroY)).withBottom (std::max (y, zeroY)));
+        }
+        g.setColour (Theme::textDim);
+        g.drawHorizontalLine ((int) zeroY, strip.getX(), strip.getRight());
+        g.setFont (Theme::font (10.0f));
+        g.drawText ("ALL", strip.withY (r.getBottom() + 1).withHeight (13), juce::Justification::centred);
+    }
+
+    // Full-band correlation over time
+    void paintCorrHistory (juce::Graphics& g)
+    {
+        auto areas = graphAreas();
+        const double rate = analyser.tickRate();
+        for (auto& a : areas)
+        {
+            auto r = a.area;
+            g.setColour (Theme::bg); g.fillRect (r);
+            int maxCount = 1;
+            for (int s : a.streams) maxCount = std::max (maxCount, analyser.correlationHistory (s).count);
+            const int window = historySeconds > 0 ? (int) (historySeconds * rate) : std::max ((int) (10 * rate), maxCount);
+            const double windowSec = window / rate;
+
+            // grid
+            g.setFont (Theme::font (11.0f));
+            for (float v : { 1.0f, 0.5f, 0.0f, -0.5f, -1.0f })
+            {
+                const float y = yFor (v, r);
+                g.setColour (v == 0.0f ? Theme::textDim.withAlpha (0.6f) : Theme::grid);
+                g.drawHorizontalLine ((int) y, r.getX(), r.getRight());
+                g.setColour (Theme::textDim);
+                g.drawText (juce::String (v, 1), juce::Rectangle<float> (r.getX() - 34, y - 7, 30, 14), juce::Justification::centredRight);
+            }
+            const double step = windowSec <= 15 ? 2 : windowSec <= 40 ? 5 : windowSec <= 90 ? 10 : windowSec <= 240 ? 30 : 60;
+            for (double t = 0; t <= windowSec + 1e-6; t += step)
+            {
+                const float x = r.getRight() - (float) (t / windowSec) * r.getWidth();
+                g.setColour (Theme::grid); g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+                g.setColour (Theme::textDim);
+                g.drawText (t == 0 ? juce::String ("now") : "-" + Theme::formatTime (t).upToLastOccurrenceOf (".", false, false),
+                            juce::Rectangle<float> (x - 24, r.getBottom() + 1, 48, 13), juce::Justification::centred);
+            }
+            g.setColour (Theme::warn.withAlpha (0.07f));
+            g.fillRect (r.withTop (yFor (0.0f, r)));
+
+            for (int s : a.streams)
+            {
+                const auto& h = analyser.correlationHistory (s);
+                const int n = std::min (h.count, window);
+                juce::Path above, below; bool started = false;
+                juce::Path line;
+                for (int i = 0; i < n; ++i)
+                {
+                    const int idx = (h.pos - n + i + Analyser::kHistoryLen) % Analyser::kHistoryLen;
+                    const float v = h.v[(size_t) idx];
+                    const float x = r.getRight() - (float) (n - 1 - i) / (float) std::max (1, window - 1) * r.getWidth();
+                    if (v <= Analyser::kGap + 0.5f) { started = false; continue; }
+                    const float y = yFor (v, r);
+                    if (! started) { line.startNewSubPath (x, y); started = true; } else line.lineTo (x, y);
+                }
+                const float zeroY = yFor (0.0f, r);
+                { g.saveState(); g.reduceClipRegion (r.withBottom (zeroY).expanded (0, 1).toNearestInt());
+                  g.setColour (colourFor (s)); g.strokePath (line, juce::PathStrokeType (1.5f)); g.restoreState(); }
+                { g.saveState(); g.reduceClipRegion (r.withTop (zeroY).toNearestInt());
+                  g.setColour (Theme::warn); g.strokePath (line, juce::PathStrokeType (1.8f)); g.restoreState(); }
+            }
+            g.setColour (Theme::textDim);
+            g.setFont (Theme::font (12.0f));
+            g.drawText (juce::String ("Full-band correlation, ") + (historySeconds > 0 ? "last " + Theme::formatTime (historySeconds).upToLastOccurrenceOf (".", false, false)
+                                                                                          : juce::String ("whole session (fit)")),
+                        r.reduced (8, 4).removeFromTop (16), juce::Justification::topLeft);
+            if (areas.size() > 1)
+            {
+                g.setColour (colourFor (a.streams[0])); g.setFont (Theme::font (13.0f, true));
+                g.drawText (a.streams[0] == 0 ? "A  Mix" : "B  Reference", r.reduced (8, 4).removeFromTop (16), juce::Justification::topRight);
+            }
+        }
     }
 
     void paintFilter (juce::Graphics& g, juce::Rectangle<float> r)
@@ -591,7 +782,7 @@ private:
                 if (best < res.spectrumDb.size())
                     lines.add (juce::String (s == 0 ? "A " : "B ") + formatValue (valueFor (res, best)));
             }
-            const float w = 112, h = 16.0f * lines.size() + 6;
+            const float w = page == Page::Correlation ? 160.0f : 112.0f, h = 16.0f * lines.size() + 6;
             auto box = juce::Rectangle<float> (hover.x + 10, r.getY() + 8, w, h);
             if (box.getRight() > r.getRight()) box.setX (hover.x - 10 - w);
             g.setColour (Theme::panel.withAlpha (0.92f));

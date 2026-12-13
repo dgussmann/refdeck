@@ -64,7 +64,9 @@ private:
     // analysis header
     juce::OwnedArray<juce::TextButton> pageBtns;
     juce::ComboBox styleBox, layoutBox, rangeBox, holdBox, weightBox;
-    juce::ComboBox imgRangeBox, envHoldBox, zoomLoBox, zoomHiBox;   // Stereo Image page
+    juce::ComboBox imgRangeBox, envHoldBox, zoomLoBox, zoomHiBox;   // Stereo Image page (Hold + zoom also on Correlation)
+    juce::ComboBox corrViewBox, histWindowBox;                      // Correlation page
+    juce::TextButton corrRangeBtn { "Range" };
     juce::TextButton showABtn { "A" }, showBBtn { "B" };
 
     // compact view
