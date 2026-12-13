@@ -16,6 +16,9 @@ public:
         std::vector<float> width;        // 0..1
         std::vector<float> correlation;  // -1..1
         std::vector<float> dynamicsDb;   // peak-to-average per band
+        std::vector<float> balance;      // -1 left .. +1 right
+        std::vector<float> widthPeak;    // held maximum width (outer envelope on the Stereo Image page)
+        float totalBalance = 0.0f, totalWidth = 0.0f; // whole signal, 20 Hz - 20 kHz
         bool active = false;             // got audio recently
     };
 
@@ -40,6 +43,7 @@ public:
 
     void setHoldSeconds (float s) { holdSeconds = juce::jlimit (0.1f, 10.0f, s); }
     void setWeighting (float dbPerOct) { weighting = dbPerOct; }
+    void setEnvelopeHoldSeconds (float s) { envHoldSeconds = juce::jlimit (0.2f, 30.0f, s); }
 
     // call at ~30 Hz
     void update (RefDeckProcessor& p, double tickSeconds)
@@ -71,6 +75,8 @@ private:
             res.width.assign (nb, 0.0f);
             res.correlation.assign (nb, 1.0f);
             res.dynamicsDb.assign (nb, 0.0f);
+            res.balance.assign (nb, 0.0f);
+            res.widthPeak.assign (nb, 0.0f);
             dynHist.assign (nb, std::vector<float> (kDynFrames, 0.0f));
             dynPos = 0; dynFilled = 0;
         }
@@ -125,6 +131,15 @@ private:
 
         const bool plot = style == refdeck::GraphStyle::Plot;
         const float a = (float) (1.0 - std::exp (-tick / holdSeconds));
+        const float envDecay = (float) std::exp (-tick / envHoldSeconds);
+        {
+            // whole-signal balance and width (20 Hz - 20 kHz)
+            const double binHz = sr / kSize;
+            const refdeck::BinRange all { std::max (1, (int) (20.0 / binHz)), std::min (kSize / 2 - 1, (int) (20000.0 / binHz)) };
+            const auto st = refdeck::bandStats (frame, all, false);
+            s.res.totalBalance += ((float) st.balance - s.res.totalBalance) * a;
+            s.res.totalWidth += ((float) st.width - s.res.totalWidth) * a;
+        }
         for (size_t b = 0; b < bands.size(); ++b)
         {
             const auto st = refdeck::bandStats (frame, binRanges[b], plot);
@@ -134,6 +149,8 @@ private:
             sd = db > sd ? sd + (db - sd) * std::min (1.0f, a * 4.0f) : sd + (db - sd) * a; // faster attack
             s.res.width[b] += ((float) st.width - s.res.width[b]) * a;
             s.res.correlation[b] += ((float) st.correlation - s.res.correlation[b]) * a;
+            s.res.balance[b] += ((float) st.balance - s.res.balance[b]) * a;
+            s.res.widthPeak[b] = std::max (s.res.width[b], s.res.widthPeak[b] * envDecay);
 
             s.dynHist[b][(size_t) s.dynPos] = (float) st.midPower;
         }
@@ -147,7 +164,6 @@ private:
             const float d = mean > 1e-14 ? (float) (10.0 * std::log10 (mx / mean)) : 0.0f;
             s.res.dynamicsDb[b] += (d - s.res.dynamicsDb[b]) * a;
         }
-        (void) sr;
     }
 
     juce::dsp::FFT fft;
@@ -157,6 +173,6 @@ private:
     std::vector<refdeck::Band> bands;
     std::vector<refdeck::BinRange> binRanges;
     double binsForRate = -1.0;
-    float holdSeconds = 0.6f, weighting = 3.0f;
+    float holdSeconds = 0.6f, weighting = 3.0f, envHoldSeconds = 2.0f;
     Stream streams[2];
 };

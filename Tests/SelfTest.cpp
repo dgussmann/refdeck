@@ -156,6 +156,17 @@ int main()
 
 
     {
+        // stereo image: balance per band from bin powers
+        BinFrame f; f.resize (8);
+        for (int i = 0; i < 8; ++i) { f.pl[(size_t) i] = 1.0f; f.pr[(size_t) i] = 0.25f; f.mid[(size_t) i] = 0.5f; f.side[(size_t) i] = 0.1f; }
+        auto st = bandStats (f, { 1, 6 }, false);
+        check (std::abs (st.balance + 0.6) < 1e-6, "balance: left 4x the power of right = -0.6 (leans left)", st.balance);
+        for (int i = 0; i < 8; ++i) f.pr[(size_t) i] = 1.0f;
+        st = bandStats (f, { 1, 6 }, false);
+        check (std::abs (st.balance) < 1e-9, "balance: equal L and R = centred", st.balance);
+    }
+
+    {
         // monitor modes (after the 10 ms glide)
         auto run = [] (MonitorMode m, bool swap, float l, float r)
         {

@@ -64,6 +64,7 @@ private:
     // analysis header
     juce::OwnedArray<juce::TextButton> pageBtns;
     juce::ComboBox styleBox, layoutBox, rangeBox, holdBox, weightBox;
+    juce::ComboBox imgRangeBox, envHoldBox, zoomLoBox, zoomHiBox;   // Stereo Image page
     juce::TextButton showABtn { "A" }, showBBtn { "B" };
 
     // compact view
@@ -79,7 +80,7 @@ private:
     juce::TextButton loopBtn { "Loop" }, cueZeroBtn { "Cue to start" };
 
     Page page = Page::Spectrum;
-    int pageStyle[4] = { 0, 2, 1, 4 };   // style per frequency page (Plot, 1/3 oct, Octave, Multi-band)
+    int pageStyle[7] = { 0, 2, 1, 4, 0, 0, 0 };   // graph style per page (indexed by Page)
     int uiSize = 1;
     bool compact = false, dragHover = false, loadingUi = false, showLogo = true;
     int lastNumTracks = -1, lastSelected = -2;

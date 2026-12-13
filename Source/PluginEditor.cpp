@@ -18,7 +18,11 @@ namespace
         { -18, "-18 LUFS" },
         { -23, "-23 LUFS  (EBU R128 broadcast)" },
         { -24, "-24 LUFS  (ATSC A/85 US broadcast)" } };
-    const Page kPageOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::Correlation, Page::Dynamics, Page::Loudness };
+    const Page kPageOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::StereoImage, Page::Correlation, Page::Dynamics, Page::Loudness };
+    const float kImgRanges[] = { 1.0f, 0.75f, 0.5f, 0.36f, 0.25f };
+    const float kEnvHolds[] = { 0.5f, 1.0f, 2.0f, 5.0f, 10.0f };
+    const double kZoomLo[] = { 20, 30, 50, 100, 200, 500, 1000 };
+    const double kZoomHi[] = { 20000, 16000, 10000, 5000, 2000, 1000, 500 };
     const float kNudges[] = { -50, -40, -30, -20, -10, -5, 0, 5, 10, 20, 30, 40, 50 };
 }
 
@@ -82,8 +86,8 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
         addAndMakeVisible (c);
 
     // ---- analysis header ----
-    const char* pageNames[] = { "Playback", "Spectrum", "Stereo", "Correlation", "Dynamics", "Loudness" };
-    for (int i = 0; i < 6; ++i)
+    const char* pageNames[] = { "Playback", "Spectrum", "Stereo", "Stereo Image", "Correlation", "Dynamics", "Loudness" };
+    for (int i = 0; i < 7; ++i)
     {
         auto* b = pageBtns.add (new juce::TextButton (pageNames[i]));
         b->setColour (juce::TextButton::buttonOnColourId, Theme::panelHi.brighter (0.35f));
@@ -93,13 +97,36 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     }
     pageBtns[0]->setTooltip ("Big stereo waveform, file details, monitor modes, named filter bands and the sync start position");
     pageBtns[2]->setTooltip ("Stereo width per band: how much of each band is side (L-R) signal");
-    pageBtns[3]->setTooltip ("Phase correlation per band: +1 mono-compatible, 0 wide, below 0 phase problems");
-    pageBtns[4]->setTooltip ("Dynamics per band: peak-to-average level over the last 3 s");
+    pageBtns[3]->setTooltip ("Where each frequency sits between left and right (line) and how wide it spreads (shape). Frequency runs bottom to top");
+    pageBtns[4]->setTooltip ("Phase correlation per band: +1 mono-compatible, 0 wide, below 0 phase problems");
+    pageBtns[5]->setTooltip ("Dynamics per band: peak-to-average level over the last 3 s");
+
+    imgRangeBox.addItemList ({ "100%", "75%", "50%", "36%", "25%" }, 1);
+    imgRangeBox.setTooltip ("Range (horizontal zoom): a smaller range magnifies small left/right differences");
+    imgRangeBox.onChange = [this] { analyserView.imageRange = kImgRanges[juce::jmax (0, imgRangeBox.getSelectedItemIndex())]; saveUiState(); };
+    envHoldBox.addItemList ({ "Hold 0.5 s", "Hold 1 s", "Hold 2 s", "Hold 5 s", "Hold 10 s" }, 1);
+    envHoldBox.setTooltip ("How long the faint outer shape holds the widest recent spread");
+    envHoldBox.onChange = [this] { analyser.setEnvelopeHoldSeconds (kEnvHolds[juce::jmax (0, envHoldBox.getSelectedItemIndex())]); saveUiState(); };
+    auto shortHz = [] (double f) { return f >= 1000 ? juce::String (f / 1000.0, f >= 10000 || std::fmod (f, 1000.0) < 1 ? 0 : 1) + "k" : juce::String ((int) f); };
+    for (double f : kZoomLo) zoomLoBox.addItem ("Lo " + shortHz (f), zoomLoBox.getNumItems() + 1);
+    for (double f : kZoomHi) zoomHiBox.addItem ("Hi " + shortHz (f), zoomHiBox.getNumItems() + 1);
+    zoomLoBox.setTooltip ("Zoom: lowest frequency shown");
+    zoomHiBox.setTooltip ("Zoom: highest frequency shown");
+    auto applyZoom = [this]
+    {
+        double lo = kZoomLo[juce::jmax (0, zoomLoBox.getSelectedItemIndex())], hi = kZoomHi[juce::jmax (0, zoomHiBox.getSelectedItemIndex())];
+        if (hi <= lo * 2.0) hi = lo * 2.0; // keep at least an octave on screen
+        analyserView.zoomLoHz = lo; analyserView.zoomHiHz = hi;
+        saveUiState();
+    };
+    zoomLoBox.onChange = applyZoom;
+    zoomHiBox.onChange = applyZoom;
+    for (auto* c : std::initializer_list<juce::Component*> { &imgRangeBox, &envHoldBox, &zoomLoBox, &zoomHiBox }) addChildComponent (c);
 
     styleBox.addItemList ({ "Plot", "Octave", "1/3 octave", "Critical", "Multi-band" }, 1);
     styleBox.onChange = [this]
     {
-        if ((int) page < 4) pageStyle[(int) page] = styleBox.getSelectedItemIndex();
+        if (page != Page::Loudness && page != Page::Playback) pageStyle[(int) page] = styleBox.getSelectedItemIndex();
         analyser.setStyle ((refdeck::GraphStyle) styleBox.getSelectedItemIndex());
         weightBox.setEnabled (styleBox.getSelectedItemIndex() == 0);
         saveUiState();
@@ -268,17 +295,18 @@ void RefDeckEditor::resized()
         auto h = analysisHeader;
         auto row1 = h.removeFromTop (h.getHeight() / 2 - 2);
         h.removeFromTop (4);
-        const int pw = juce::jmin (110, row1.getWidth() / 6);
+        const int pw = juce::jmin (110, row1.getWidth() / pageBtns.size());
         for (auto* b : pageBtns) { b->setBounds (row1.removeFromLeft (pw - 2)); row1.removeFromLeft (2); }
         auto row2 = h;
         showBBtn.setBounds (row2.removeFromRight (34)); row2.removeFromRight (2);
         showABtn.setBounds (row2.removeFromRight (34)); row2.removeFromRight (8);
-        const int w = juce::jmin (130, row2.getWidth() / 5);
-        styleBox.setBounds (row2.removeFromLeft (w).reduced (1, 0));
-        layoutBox.setBounds (row2.removeFromLeft (w).reduced (1, 0));
-        rangeBox.setBounds (row2.removeFromLeft (w).reduced (1, 0));
-        holdBox.setBounds (row2.removeFromLeft (w).reduced (1, 0));
-        weightBox.setBounds (row2.removeFromLeft (w).reduced (1, 0));
+        // lay out whichever option boxes this page shows, left to right
+        juce::Array<juce::Component*> boxes;
+        for (auto* c : std::initializer_list<juce::Component*> { &styleBox, &layoutBox, &rangeBox, &imgRangeBox, &holdBox, &envHoldBox,
+                                                                 &zoomLoBox, &zoomHiBox, &weightBox })
+            if (c->isVisible()) boxes.add (c);
+        const int w = boxes.isEmpty() ? 0 : juce::jmin (130, row2.getWidth() / boxes.size());
+        for (auto* c : boxes) c->setBounds (row2.removeFromLeft (w).reduced (1, 0));
     }
     r.removeFromTop (4);
     analyserView.setBounds (r);
@@ -393,9 +421,13 @@ void RefDeckEditor::setPage (Page p)
     analyserView.page = p;
     for (int i = 0; i < pageBtns.size(); ++i) pageBtns[i]->setToggleState (kPageOrder[i] == p, juce::dontSendNotification);
     const bool pb = p == Page::Playback;
+    const bool img = p == Page::StereoImage;
     const bool freqPage = p != Page::Loudness && ! pb;
-    for (auto* c : std::initializer_list<juce::Component*> { &styleBox, &layoutBox, &weightBox }) c->setVisible (freqPage && ! compact);
+    for (auto* c : std::initializer_list<juce::Component*> { &styleBox, &layoutBox }) c->setVisible (freqPage && ! compact);
+    weightBox.setVisible (freqPage && ! img && ! compact);
     rangeBox.setVisible (p == Page::Spectrum && ! compact);
+    for (auto* c : std::initializer_list<juce::Component*> { &imgRangeBox, &envHoldBox, &zoomLoBox, &zoomHiBox }) c->setVisible (img && ! compact);
+    holdBox.setTooltip (img ? "Average: how smoothly the balance line and spread follow the music" : "Meter hold / averaging time");
     for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &waveform, &loopBtn, &cueZeroBtn, &holdBox, &showABtn, &showBBtn })
         c->setVisible (! pb && ! compact);
     playbackView.setVisible (pb && ! compact);
@@ -406,6 +438,7 @@ void RefDeckEditor::setPage (Page p)
         weightBox.setEnabled (pageStyle[(int) p] == 0);
     }
     analyserView.repaint();
+    resized();
 }
 
 void RefDeckEditor::updateMatchModeLabels()
@@ -503,7 +536,13 @@ void RefDeckEditor::saveUiState()
     u.setProperty ("weight", weightBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("showA", showABtn.getToggleState(), nullptr);
     u.setProperty ("showB", showBBtn.getToggleState(), nullptr);
-    u.setProperty ("styles", juce::String (pageStyle[0]) + "," + juce::String (pageStyle[1]) + "," + juce::String (pageStyle[2]) + "," + juce::String (pageStyle[3]), nullptr);
+    juce::StringArray st;
+    for (int s : pageStyle) st.add (juce::String (s));
+    u.setProperty ("styles", st.joinIntoString (","), nullptr);
+    u.setProperty ("imgRange", imgRangeBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("envHold", envHoldBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("zoomLo", zoomLoBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("zoomHi", zoomHiBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("uiSize", uiSize, nullptr);
     u.setProperty ("compact", compact, nullptr);
 }
@@ -513,7 +552,11 @@ void RefDeckEditor::loadUiState()
     const juce::ScopedValueSetter<bool> svs (loadingUi, true);
     auto& u = proc.uiState;
     auto styles = juce::StringArray::fromTokens (u.getProperty ("styles", "0,2,1,4").toString(), ",", "");
-    for (int i = 0; i < 4 && i < styles.size(); ++i) pageStyle[i] = juce::jlimit (0, 4, styles[i].getIntValue());
+    for (int i = 0; i < 7 && i < styles.size(); ++i) pageStyle[i] = juce::jlimit (0, 4, styles[i].getIntValue());
+    imgRangeBox.setSelectedItemIndex (u.getProperty ("imgRange", 0), juce::sendNotificationSync);
+    envHoldBox.setSelectedItemIndex (u.getProperty ("envHold", 2), juce::sendNotificationSync);
+    zoomLoBox.setSelectedItemIndex (u.getProperty ("zoomLo", 0), juce::sendNotificationSync);
+    zoomHiBox.setSelectedItemIndex (u.getProperty ("zoomHi", 0), juce::sendNotificationSync);
     layoutBox.setSelectedItemIndex (u.getProperty ("layout", 2), juce::sendNotificationSync);
     rangeBox.setSelectedItemIndex (u.getProperty ("range", 2), juce::sendNotificationSync);
     holdBox.setSelectedItemIndex (u.getProperty ("hold", 2), juce::sendNotificationSync);
@@ -522,5 +565,5 @@ void RefDeckEditor::loadUiState()
     showBBtn.setToggleState (u.getProperty ("showB", true), juce::sendNotificationSync);
     uiSize = juce::jlimit (0, 3, (int) u.getProperty ("uiSize", 1));
     compact = u.getProperty ("compact", false);
-    setPage ((Page) juce::jlimit (0, 5, (int) u.getProperty ("page", 0)));
+    setPage ((Page) juce::jlimit (0, 6, (int) u.getProperty ("page", 0)));
 }

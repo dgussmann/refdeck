@@ -77,6 +77,7 @@ struct BandStats
     double midPower = 0;    // summed (bars) or mean (plot) mid power
     double width = 0;       // side / (mid + side), 0 = mono, 0.5 = uncorrelated, 1 = all side
     double correlation = 1; // -1 .. +1
+    double balance = 0;     // -1 = all left, 0 = centred, +1 = all right (power balance)
 };
 
 struct BinRange { int first, last; }; // inclusive
@@ -108,6 +109,7 @@ inline BandStats bandStats (const BinFrame& f, BinRange br, bool meanPower)
     st.midPower = meanPower ? m / n : m;
     st.width = (m + s) > 1e-20 ? s / (m + s) : 0.0;
     st.correlation = (l > 1e-20 && r > 1e-20) ? std::clamp (x / std::sqrt (l * r), -1.0, 1.0) : 1.0;
+    st.balance = (l + r) > 1e-20 ? std::clamp ((r - l) / (l + r), -1.0, 1.0) : 0.0;
     return st;
 }
 

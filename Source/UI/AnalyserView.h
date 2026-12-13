@@ -3,7 +3,7 @@
 #include "../Analyser.h"
 #include "../PluginProcessor.h"
 
-enum class Page { Spectrum = 0, Stereo, Correlation, Dynamics, Loudness, Playback };
+enum class Page { Spectrum = 0, Stereo, Correlation, Dynamics, Loudness, Playback, StereoImage };
 enum class Layout { Single = 0, Dual, Layered };
 
 // What the listening filter currently passes, from the parameters
@@ -44,6 +44,9 @@ public:
     float rangeDb = 60.0f;   // spectrum span
     float topDb = 0.0f;      // spectrum top
     bool filterLatch = false; // keep the listen filter on after releasing the mouse
+    // Stereo Image page
+    float imageRange = 1.0f;            // horizontal zoom: 1 = full left/right, 0.25 = +-25 %
+    double zoomLoHz = 20.0, zoomHiHz = 20000.0;
 
     // called by the editor at ~30 Hz
     void tick()
@@ -61,6 +64,7 @@ public:
     {
         g.fillAll (Theme::panel);
         if (page == Page::Loudness) { paintLoudness (g); return; }
+        if (page == Page::StereoImage) { paintImage (g); return; }
 
         auto areas = graphAreas();
         for (size_t i = 0; i < areas.size(); ++i)
@@ -101,7 +105,7 @@ public:
         auto r = areaAt (e.position);
         if (r.isEmpty()) return;
         dragging = true;
-        setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) freqForX (e.position.x, r));
+        setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) freqAt (e.position, r));
         setParamPlain (proc.apvts, ParamIDs::filterOn, 1.0f);
     }
 
@@ -111,7 +115,7 @@ public:
         if (! dragging) return;
         auto r = areaAt ({ juce::jlimit (0.0f, (float) getWidth() - 1, e.position.x), (float) getHeight() * 0.5f });
         if (r.isEmpty()) r = graphAreas().front().area;
-        setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) freqForX (e.position.x, r));
+        setParamPlain (proc.apvts, ParamIDs::filterFreq, (float) freqAt (e.position, r));
     }
 
     void mouseUp (const juce::MouseEvent&) override
@@ -147,7 +151,9 @@ private:
 
     std::vector<GraphArea> graphAreas() const
     {
-        auto r = getLocalBounds().toFloat().reduced (36, 10).withTrimmedBottom (14).withTrimmedRight (-24);
+        auto r = page == Page::StereoImage
+                   ? getLocalBounds().toFloat().reduced (12, 8).withTrimmedRight (34).withTrimmedBottom (46) // freq labels right, balance meter below
+                   : getLocalBounds().toFloat().reduced (36, 10).withTrimmedBottom (14).withTrimmedRight (-24);
         std::vector<int> visible;
         if (showA) visible.push_back (0);
         if (showB) visible.push_back (1);
@@ -155,8 +161,9 @@ private:
             return { { r, { proc.isMonitoringB() ? 1 : 0 } } };
         if (layout == Layout::Dual)
         {
-            auto left = r.removeFromLeft (r.getWidth() * 0.5f - 6);
-            r.removeFromLeft (12);
+            const float gap = page == Page::StereoImage ? 46.0f : 12.0f;
+            auto left = r.removeFromLeft (r.getWidth() * 0.5f - gap * 0.5f);
+            r.removeFromLeft (gap);
             return { { left, { 0 } }, { r, { 1 } } };
         }
         return { { r, visible } };
@@ -166,6 +173,231 @@ private:
     {
         for (auto& a : graphAreas()) if (a.area.withY (0).withHeight ((float) getHeight()).contains (p)) return a.area;
         return {};
+    }
+
+    // ---- Stereo Image: frequency runs bottom (low) to top (high) ----
+    float yForFreq (double f, juce::Rectangle<float> r) const
+    {
+        const double t = std::log (juce::jlimit (zoomLoHz, zoomHiHz, f) / zoomLoHz) / std::log (zoomHiHz / zoomLoHz);
+        return r.getBottom() - r.getHeight() * (float) t;
+    }
+    double freqForY (float y, juce::Rectangle<float> r) const
+    {
+        const double t = juce::jlimit (0.0, 1.0, (double) ((r.getBottom() - y) / r.getHeight()));
+        return zoomLoHz * std::pow (zoomHiHz / zoomLoHz, t);
+    }
+    float xForPan (float v, juce::Rectangle<float> r) const
+    {
+        return r.getCentreX() + juce::jlimit (-1.0f, 1.0f, v / imageRange) * r.getWidth() * 0.5f;
+    }
+    double freqAt (juce::Point<float> p, juce::Rectangle<float> r) const
+    {
+        return page == Page::StereoImage ? freqForY (p.y, r) : freqForX (p.x, r);
+    }
+
+    void paintImage (juce::Graphics& g)
+    {
+        auto areas = graphAreas();
+        const auto& bands = analyser.getBands();
+        for (auto& a : areas)
+        {
+            auto r = a.area;
+            g.setColour (Theme::bg);
+            g.fillRect (r);
+
+            // grid: frequency lines (labels on the right), pan lines
+            g.setFont (Theme::font (11.0f));
+            for (double f : { 20.0, 30.0, 50.0, 70.0, 100.0, 200.0, 300.0, 500.0, 700.0, 1000.0, 2000.0, 3000.0, 5000.0, 7000.0, 10000.0, 20000.0 })
+            {
+                if (f < zoomLoHz - 1e-6 || f > zoomHiHz + 1e-6) continue;
+                const float y = yForFreq (f, r);
+                g.setColour (Theme::grid.withAlpha (0.7f));
+                g.drawHorizontalLine ((int) y, r.getX(), r.getRight());
+                g.setColour (Theme::textDim);
+                const auto label = f >= 1000 ? juce::String ((int) (f / 1000)) + "k" : juce::String ((int) f);
+                g.drawText (label, juce::Rectangle<float> (r.getRight() + 3, y - 7, 34, 14), juce::Justification::centredLeft);
+            }
+            for (float v : { -0.5f, 0.5f })
+            {
+                g.setColour (Theme::grid);
+                const float x = r.getCentreX() + v * r.getWidth() * 0.5f;
+                g.drawVerticalLine ((int) x, r.getY(), r.getBottom());
+            }
+            g.setColour (Theme::textDim.withAlpha (0.6f));
+            g.drawVerticalLine ((int) r.getCentreX(), r.getY(), r.getBottom());
+
+            for (int s : a.streams) paintImageStream (g, r, s, bands, a.streams.size() > 1);
+
+            // filter band (horizontal)
+            if (proc.apvts.getRawParameterValue (ParamIDs::filterOn)->load() > 0.5f)
+            {
+                const auto e = currentFilterRange (proc.apvts);
+                const float y0 = e.highHz >= zoomHiHz ? r.getY() : yForFreq (e.highHz, r);
+                const float y1 = e.lowHz <= zoomLoHz ? r.getBottom() : yForFreq (e.lowHz, r);
+                g.setColour (Theme::filter.withAlpha (0.13f));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (r.getX(), y0, r.getRight(), y1));
+                g.setColour (Theme::filter.withAlpha (0.8f));
+                if (e.highHz < zoomHiHz) g.drawHorizontalLine ((int) y0, r.getX(), r.getRight());
+                if (e.lowHz > zoomLoHz) g.drawHorizontalLine ((int) y1, r.getX(), r.getRight());
+                g.setFont (Theme::font (11.5f, true));
+                g.drawText (filterRangeText (proc.apvts), juce::Rectangle<float> (r.getX() + 6, y0 + 2, 160, 15), juce::Justification::centredLeft);
+            }
+
+            // labels
+            g.setColour (Theme::textDim);
+            g.setFont (Theme::font (11.0f));
+            auto lab = juce::Rectangle<float> (r.getX(), r.getBottom() + 2, r.getWidth(), 13);
+            g.drawText ("LEFT", lab, juce::Justification::centredLeft);
+            g.drawText ("0", lab, juce::Justification::centred);
+            g.drawText ("RIGHT", lab, juce::Justification::centredRight);
+            if (imageRange < 0.99f)
+            {
+                g.drawText (juce::String ((int) std::lround (imageRange * 100)) + "%", lab.withTrimmedLeft (34), juce::Justification::centredLeft);
+                g.drawText (juce::String ((int) std::lround (imageRange * 100)) + "%", lab.withTrimmedRight (40), juce::Justification::centredRight);
+            }
+            if (areas.size() > 1)
+            {
+                g.setColour (colourFor (a.streams[0]));
+                g.setFont (Theme::font (13.0f, true));
+                g.drawText (a.streams[0] == 0 ? "A  Mix" : "B  Reference", r.reduced (8, 4).removeFromTop (18), juce::Justification::topLeft);
+            }
+
+            // overall balance meter
+            auto meter = juce::Rectangle<float> (r.getX(), r.getBottom() + 18, r.getWidth(), 22);
+            g.setColour (Theme::bg);
+            g.fillRoundedRectangle (meter, 3);
+            g.setColour (Theme::grid);
+            g.drawVerticalLine ((int) meter.getCentreX(), meter.getY(), meter.getBottom());
+            const float laneH = meter.getHeight() / (float) a.streams.size();
+            for (size_t k = 0; k < a.streams.size(); ++k)
+            {
+                const int s = a.streams[k];
+                const auto& res = analyser.result (s);
+                auto lane = meter.withHeight (laneH).translated (0, laneH * (float) k).reduced (0, 2);
+                const float bx = xForPan (res.totalBalance, lane);
+                const float half = res.totalWidth / imageRange * lane.getWidth() * 0.5f;
+                g.setColour (colourFor (s).withAlpha (res.active ? 0.30f : 0.12f));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (std::max (lane.getX(), bx - half), lane.getY(), std::min (lane.getRight(), bx + half), lane.getBottom()));
+                g.setColour (colourFor (s).withAlpha (res.active ? 1.0f : 0.4f));
+                g.fillRect (juce::Rectangle<float> (bx - 1.5f, lane.getY(), 3.0f, lane.getHeight()));
+            }
+        }
+        paintImageCrosshair (g, areas);
+
+        if (! anyActive())
+        {
+            g.setColour (Theme::textDim);
+            g.setFont (Theme::font (14.0f));
+            g.drawText ("Press play in Ableton (or Play in Manual mode) to analyse", getLocalBounds(), juce::Justification::centred);
+        }
+    }
+
+    // Mirrored width spread around each band's left/right position, a held outer envelope, and the balance line.
+    void paintImageStream (juce::Graphics& g, juce::Rectangle<float> r, int s, const std::vector<refdeck::Band>& bands, bool layered)
+    {
+        const auto& res = analyser.result (s);
+        if (res.balance.size() != bands.size() || bands.empty()) return;
+        const auto col = colourFor (s);
+        const float act = res.active ? 1.0f : 0.35f;
+        // quiet bands fade out so noise floor doesn't paint a wide image
+        auto levelAlpha = [&res] (size_t b) { return juce::jlimit (0.0f, 1.0f, juce::jmap (res.spectrumDb[b], -84.0f, -48.0f, 0.0f, 1.0f)); };
+
+        g.saveState();
+        g.reduceClipRegion (r.toNearestInt());
+        const bool plot = analyser.getStyle() == refdeck::GraphStyle::Plot;
+        auto inZoom = [this] (const refdeck::Band& b) { return b.hi >= zoomLoHz && b.lo <= zoomHiHz; };
+
+        if (plot)
+        {
+            auto spreadPath = [&] (const std::vector<float>& width)
+            {
+                juce::Path p; bool started = false;
+                std::vector<juce::Point<float>> leftSide;
+                for (size_t b = 0; b < bands.size(); ++b)
+                {
+                    if (! inZoom (bands[b])) continue;
+                    const float y = yForFreq (bands[b].centre, r);
+                    const float w = width[b] * levelAlpha (b);
+                    const float xr = xForPan (res.balance[b] + w, r), xl = xForPan (res.balance[b] - w, r);
+                    if (! started) { p.startNewSubPath (xr, y); started = true; } else p.lineTo (xr, y);
+                    leftSide.push_back ({ xl, y });
+                }
+                for (auto it = leftSide.rbegin(); it != leftSide.rend(); ++it) p.lineTo (*it);
+                p.closeSubPath();
+                return p;
+            };
+            g.setColour (col.withAlpha ((layered ? 0.10f : 0.16f) * act));
+            g.fillPath (spreadPath (res.widthPeak));
+            g.setColour (col.withAlpha ((layered ? 0.22f : 0.38f) * act));
+            g.fillPath (spreadPath (res.width));
+
+            juce::Path line; bool started = false;
+            for (size_t b = 0; b < bands.size(); ++b)
+            {
+                if (! inZoom (bands[b])) continue;
+                const float x = xForPan (res.balance[b], r), y = yForFreq (bands[b].centre, r);
+                if (! started) { line.startNewSubPath (x, y); started = true; } else line.lineTo (x, y);
+            }
+            g.setColour (col.brighter (0.3f).withAlpha (act));
+            g.strokePath (line, juce::PathStrokeType (1.5f));
+        }
+        else
+        {
+            for (size_t b = 0; b < bands.size(); ++b)
+            {
+                if (! inZoom (bands[b])) continue;
+                const float y0 = yForFreq (bands[b].hi, r) + 1, y1 = yForFreq (bands[b].lo, r) - 1;
+                const float la = levelAlpha (b);
+                auto span = [&] (float w) { return juce::Rectangle<float>::leftTopRightBottom (xForPan (res.balance[b] - w * la, r), y0, xForPan (res.balance[b] + w * la, r), y1); };
+                g.setColour (col.withAlpha (0.14f * act)); g.fillRect (span (res.widthPeak[b]));
+                g.setColour (col.withAlpha (0.45f * act)); g.fillRect (span (res.width[b]));
+                g.setColour (col.brighter (0.3f).withAlpha (act));
+                g.fillRect (juce::Rectangle<float> (xForPan (res.balance[b], r) - 1.5f, y0, 3.0f, y1 - y0));
+            }
+        }
+        g.restoreState();
+    }
+
+    void paintImageCrosshair (juce::Graphics& g, const std::vector<GraphArea>& areas)
+    {
+        if (hover.x < 0) return;
+        for (auto& a : areas)
+        {
+            auto r = a.area;
+            if (! r.contains (hover)) continue;
+            g.setColour (Theme::text.withAlpha (0.35f));
+            g.drawHorizontalLine ((int) hover.y, r.getX(), r.getRight());
+            const double f = freqForY (hover.y, r);
+            const auto& bands = analyser.getBands();
+            size_t best = 0; double bestD = 1e9;
+            for (size_t b = 0; b < bands.size(); ++b)
+            {
+                const double d = std::abs (std::log (bands[b].centre / f));
+                if (d < bestD) { bestD = d; best = b; }
+            }
+            juce::StringArray lines;
+            lines.add (Theme::formatHz (f));
+            for (int s : a.streams)
+            {
+                const auto& res = analyser.result (s);
+                if (best >= res.balance.size()) continue;
+                const float bal = res.balance[best];
+                const juce::String pos = std::abs (bal) < 0.02f ? "centre" : juce::String ((int) std::lround (std::abs (bal) * 100)) + (bal < 0 ? "% L" : "% R");
+                lines.add (juce::String (s == 0 ? "A " : "B ") + pos + ", width " + juce::String ((int) std::lround (res.width[best] * 100)) + "%");
+            }
+            const float w = 168, h = 16.0f * lines.size() + 6;
+            auto box = juce::Rectangle<float> (hover.x + 12, hover.y - h - 6, w, h);
+            if (box.getRight() > r.getRight()) box.setX (hover.x - 12 - w);
+            if (box.getY() < r.getY()) box.setY (hover.y + 8);
+            g.setColour (Theme::panel.withAlpha (0.92f));
+            g.fillRoundedRectangle (box, 4);
+            g.setFont (Theme::font (12.0f));
+            for (int i = 0; i < lines.size(); ++i)
+            {
+                g.setColour (i == 0 ? Theme::text : (lines[i].startsWith ("A") ? Theme::streamA : Theme::streamB));
+                g.drawText (lines[i], box.reduced (6, 3).withHeight (16).translated (0, 16.0f * i), juce::Justification::centredLeft);
+            }
+        }
     }
 
     static float xForFreq (double f, juce::Rectangle<float> r)
@@ -189,6 +421,7 @@ private:
             case Page::Dynamics:    lo = 0.0f; hi = 24.0f; break;
             case Page::Loudness:
             case Page::Playback:
+            case Page::StereoImage:
             default:                lo = 0; hi = 1; break;
         }
     }
@@ -203,6 +436,7 @@ private:
             case Page::Dynamics:    return res.dynamicsDb[b];
             case Page::Loudness:
             case Page::Playback:
+            case Page::StereoImage:
             default:                return 0.0f;
         }
     }
@@ -217,6 +451,7 @@ private:
             case Page::Dynamics:    return juce::String (v, 1) + " dB";
             case Page::Loudness:
             case Page::Playback:
+            case Page::StereoImage:
             default:                return {};
         }
     }
