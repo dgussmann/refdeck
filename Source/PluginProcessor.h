@@ -7,6 +7,7 @@
 #include "Dsp/Matching.h"
 #include "Dsp/Monitor.h"
 #include "Dsp/MusicalTime.h"
+#include "Dsp/Align.h"
 
 namespace ParamIDs
 {
@@ -189,6 +190,21 @@ public:
     int getFilterSlopeDb() const { return ((int) pFilterSlope->load() + 1) * 12; }
     StereoFifo fifoA, fifoB;                // post-match signals for the analyser
     std::atomic<float> outPeakL { 0.0f }, outPeakR { 0.0f };
+
+    // ---- alignment window (delay compensation) ----
+    enum class AlignListen { Normal = 0, Sum = 1, Difference = 2 };
+    std::atomic<int> alignListen { 0 };       // what you hear while the window is open
+    std::atomic<bool> alignActive { false };  // window open: measure the null and capture A and B
+    std::atomic<float> nullDepthDb { 0.0f };  // level of A - B relative to A (lower = better aligned)
+    std::atomic<bool> nullValid { false };
+    int getNudgeSamples() const;
+    void setNudgeSamples (int samples);
+    refdeck::AlignResult findAlignment();     // message thread; applies nothing
+    void setAlignActive (bool on);
+
+    // ---- graphics latency: delay the audio so it lines up with the graphs (reported to the host) ----
+    std::atomic<float> graphicsLatencyMs { 0.0f };
+    void setGraphicsLatencyMs (float ms);
     std::atomic<bool> refRunning { false };
 
     // settings (persisted)
@@ -196,6 +212,14 @@ public:
     std::atomic<float> targetLufs { -14.0f };
     std::atomic<double> syncStartSec { 0.0 };
     std::atomic<float> nudgeMs { 0.0f };
+
+    // ---- reference storage: stream from disk (default) or keep in RAM ----
+    std::atomic<bool> streamFromDisk { true };
+    void setStreamFromDisk (bool b);                    // app-wide preference; reloads the tracks that follow it
+    void setTrackStorage (int index, int storage);      // 0 = follow the setting, 1 = RAM, 2 = disk
+    struct MemoryUse { juce::int64 ramBytes = 0, streamedBytes = 0; int streamed = 0, inRam = 0; };
+    MemoryUse getMemoryUse();
+    static bool loadStreamPreference();
     std::atomic<bool> revertToAOnClose { false };
     juce::ValueTree uiState { "UI" };       // message-thread only
 
@@ -212,12 +236,23 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     RefTrackPtr makeTrack (const juce::File& f);
     void startLoad (RefTrackPtr t);
-    void loadTrack (RefTrackPtr t, double rate);
+    void loadTrack (RefTrackPtr t, double rate, int generation);
     void renderReference (RefTrack* t, float* L, float* R, int n, PlayMode mode, bool playing,
                           juce::int64 hostSamples, bool hostTimeValid);
 
     juce::AudioFormatManager formats;
     juce::ThreadPool loader { 2 };
+
+    // Keeps the part of a streamed reference that's about to play in memory, so the audio thread never waits on the disk
+    struct Prefetcher : juce::Thread
+    {
+        explicit Prefetcher (RefDeckProcessor& p) : juce::Thread ("RefDeck prefetch"), proc (p) {}
+        void run() override { while (! threadShouldExit()) { proc.prefetchStreamedAudio(); wait (25); } }
+        RefDeckProcessor& proc;
+    };
+    Prefetcher prefetcher { *this };
+    void prefetchStreamedAudio();
+    bool shouldStream (const RefTrack& t) const;
 
     std::mutex trackLock;
     std::vector<RefTrackPtr> tracks;
@@ -230,6 +265,20 @@ private:
     std::atomic<double> hostBpm { 120.0 };
     std::atomic<int> timeSigNum { 4 }, timeSigDen { 4 };
     std::atomic<juce::int64> seekRequest { -1 };
+
+    // alignment capture (audio thread writes while capturing; findAlignment pauses it to read)
+    std::vector<float> capA, capB;
+    std::atomic<int> capWrite { 0 }, capFilled { 0 };
+    std::atomic<bool> capPaused { false };
+    double nullDiffE = 0.0, nullRefE = 0.0;
+    float lastNullNudge = 0.0f;
+
+    // graphics-latency delay line
+    juce::AudioBuffer<float> delayBuf;
+    int delayWrite = 0;
+    std::atomic<int> delaySamples { 0 };
+    int lastDelaySamples = 0;
+    void updateLatency();
 
     // audio-thread state
     refdeck::ListenFilter filter, filterA2, filterB2;

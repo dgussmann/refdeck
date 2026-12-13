@@ -7,7 +7,8 @@ namespace
 {
     constexpr int kFadeLen = 256;      // track-switch crossfade (samples)
     constexpr int kLoopXfade = 256;    // loop wrap crossfade (samples)
-    constexpr double kMaxSeconds = 30.0 * 60.0;
+    constexpr double kMaxSeconds = 30.0 * 60.0;          // in RAM
+    constexpr double kMaxStreamSeconds = 4.0 * 3600.0;   // streamed from disk
     constexpr int kThumbPoints = 4000;
 }
 
@@ -37,6 +38,12 @@ RefDeckProcessor::RefDeckProcessor()
     for (auto id : { ParamIDs::playMode, ParamIDs::refSelect, ParamIDs::matchSelectedTrig, ParamIDs::matchAllTrig,
                      ParamIDs::cueSelect, ParamIDs::trackGain, ParamIDs::filterPreset })
         apvts.addParameterListener (id, this);
+    streamFromDisk.store (loadStreamPreference());
+    {   // clear disk-cache files left behind by a crash (normal ones are removed as soon as they're opened)
+        for (auto& f : TrackAudio::cacheFolder().findChildFiles (juce::File::findFiles, false, "*.f32"))
+            if (f.getLastModificationTime() < juce::Time::getCurrentTime() - juce::RelativeTime::hours (6)) f.deleteFile();
+    }
+    prefetcher.startThread (juce::Thread::Priority::normal);
     applyUserDefaults();  // your saved defaults; a recalled session overrides them in setStateInformation
     startTimer (700); // a new instance with no session state may load the default reference set
 
@@ -54,6 +61,8 @@ RefDeckProcessor::~RefDeckProcessor()
                      ParamIDs::cueSelect, ParamIDs::trackGain, ParamIDs::filterPreset })
         apvts.removeParameterListener (id, this);
     if (archiveThread != nullptr) archiveThread->stopThread (10000);
+    for (auto& t : getTracksSnapshot()) t->cancelLoad.store (true);
+    prefetcher.stopThread (2000);
     loader.removeAllJobs (true, 20000);
 }
 
@@ -124,6 +133,14 @@ void RefDeckProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     filterA2.prepare (sampleRate);
     filterB2.prepare (sampleRate);
     pfBuf.setSize (2, samplesPerBlock * 2 + 32, false, false, true);
+    {
+        int capSize = 1; while (capSize < (int) (sampleRate * 3.0)) capSize <<= 1;
+        capA.assign ((size_t) capSize, 0.0f); capB.assign ((size_t) capSize, 0.0f);
+        capWrite.store (0); capFilled.store (0);
+        delayBuf.setSize (2, (int) (sampleRate * 0.25) + samplesPerBlock + 8);
+        delayBuf.clear(); delayWrite = 0;
+        updateLatency();
+    }
     monitor.prepare (sampleRate);
     for (auto* s : { &gainA, &gainB, &bMix }) s->reset (sampleRate, 0.015);
     gainA.setCurrentAndTargetValue (1.0f);
@@ -141,9 +158,9 @@ void RefDeckProcessor::renderReference (RefTrack* t, float* L, float* R, int n, 
 {
     const auto& a = *t->audio;
     const double sr = t->rate;
-    const juce::int64 len = a.getNumSamples();
-    const float* srcL = a.getReadPointer (0);
-    const float* srcR = a.getReadPointer (1);
+    const juce::int64 len = a.length;
+    const float* srcL = a.l;
+    const float* srcR = a.r;
 
     juce::int64 ls = (juce::int64) (t->loopStartSec.load() * sr);
     juce::int64 le = (juce::int64) (t->loopEndSec.load() * sr);
@@ -338,6 +355,46 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     gainA.setTargetValue ((float) dbToGain (pLevelA->load() + getMatchGainA()));
     gainB.setTargetValue ((float) dbToGain (pLevelB->load() + trackMatchDb));
     bMix.setTargetValue (monB ? 1.0f : 0.0f);
+    const bool aligning = alignActive.load();
+    if (aligning && bAudible && running)
+    {
+        // null depth (A - B at the matched levels) and a capture of both for "Find offset"
+        const float ga = (float) dbToGain (getMatchGainA()), gb = (float) dbToGain (trackMatchDb);
+        double d = 0, r = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const float xl = aL[i] * ga - bL[i] * gb, xr = aR[i] * ga - bR[i] * gb;
+            d += (double) xl * xl + (double) xr * xr;
+            r += (double) aL[i] * aL[i] * ga * ga + (double) aR[i] * aR[i] * ga * ga;
+        }
+        // start fresh whenever the offset changes, so the reading answers each step straight away
+        const float nudgeNow = nudgeMs.load();
+        if (nudgeNow != lastNullNudge) { nullDiffE = 0; nullRefE = 0; lastNullNudge = nudgeNow; }
+        const double k = std::exp (-(double) n / (0.3 * sr));
+        nullDiffE = nullDiffE * k + d; nullRefE = nullRefE * k + r;
+        if (nullRefE > 1e-9) { nullDepthDb.store ((float) (10.0 * std::log10 (std::max (nullDiffE, 1e-12) / nullRefE))); nullValid.store (true); }
+        if (! capPaused.load() && ! capA.empty())
+        {
+            const int mask = (int) capA.size() - 1;
+            int w = capWrite.load();
+            for (int i = 0; i < n; ++i) { capA[(size_t) w] = aL[i] + aR[i]; capB[(size_t) w] = bL[i] + bR[i]; w = (w + 1) & mask; }
+            capWrite.store (w);
+            capFilled.store (std::min ((int) capA.size(), capFilled.load() + n));
+        }
+    }
+    const int listen = aligning ? alignListen.load() : 0;
+    if (listen != 0)
+    {
+        for (int i = 0; i < n; ++i)
+        {
+            bMix.getNextValue();
+            const float ga = gainA.getNextValue(), gb = gainB.getNextValue() * (listen == 2 ? -1.0f : 1.0f);
+            const float s = listen == 1 ? 0.5f : 1.0f;
+            L[i] = (aL[i] * ga + bL[i] * gb) * s;
+            if (R != L) R[i] = (aR[i] * ga + bR[i] * gb) * s;
+        }
+    }
+    else
     for (int i = 0; i < n; ++i)
     {
         const float m = bMix.getNextValue();
@@ -360,6 +417,81 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     const float pr = buffer.getNumChannels() > 1 ? buffer.getMagnitude (1, 0, n) : pl;
     outPeakL.store (std::max (outPeakL.load(), pl));
     outPeakR.store (std::max (outPeakR.load(), pr));
+
+    // ---- graphics latency: the graphs and meters above see the audio now, you hear it a little later ----
+    const int dly = delaySamples.load();
+    if (dly != lastDelaySamples) { delayBuf.clear(); delayWrite = 0; lastDelaySamples = dly; }
+    if (dly > 0 && dly < delayBuf.getNumSamples() - n)
+    {
+        const int size = delayBuf.getNumSamples();
+        for (int c = 0; c < std::min (2, buffer.getNumChannels()); ++c)
+        {
+            float* x = buffer.getWritePointer (c);
+            float* d = delayBuf.getWritePointer (c);
+            int w = delayWrite;
+            for (int i = 0; i < n; ++i)
+            {
+                int rd = w - dly; if (rd < 0) rd += size;
+                const float in = x[i];
+                x[i] = d[rd];
+                d[w] = in;
+                if (++w == size) w = 0;
+            }
+        }
+        delayWrite = (delayWrite + n) % size;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+int RefDeckProcessor::getNudgeSamples() const
+{
+    const double sr = currentRate.load() > 0 ? currentRate.load() : 48000.0;
+    return (int) std::llround (nudgeMs.load() * 0.001 * sr);
+}
+
+void RefDeckProcessor::setNudgeSamples (int samples)
+{
+    const double sr = currentRate.load() > 0 ? currentRate.load() : 48000.0;
+    nudgeMs.store ((float) (samples * 1000.0 / sr));
+}
+
+void RefDeckProcessor::setAlignActive (bool on)
+{
+    if (on) { nullValid.store (false); capFilled.store (0); }
+    else alignListen.store (0);
+    alignActive.store (on);
+}
+
+refdeck::AlignResult RefDeckProcessor::findAlignment()
+{
+    const double sr = currentRate.load() > 0 ? currentRate.load() : 48000.0;
+    const int n = std::min (capFilled.load(), (int) (sr * 2.0));
+    if (capA.empty() || n < (int) (sr * 0.5)) return {};
+    capPaused.store (true);
+    juce::Thread::sleep (30);   // let the audio thread finish the block it may be writing
+    std::vector<float> a ((size_t) n), b ((size_t) n);
+    const int mask = (int) capA.size() - 1, end = capWrite.load();
+    for (int i = 0; i < n; ++i)
+    {
+        const int k = (end - n + i) & mask;
+        a[(size_t) i] = capA[(size_t) k]; b[(size_t) i] = capB[(size_t) k];
+    }
+    capPaused.store (false);
+    return refdeck::findAlignment (a.data(), b.data(), n, (int) (sr * 0.25));   // up to +-250 ms
+}
+
+void RefDeckProcessor::setGraphicsLatencyMs (float ms)
+{
+    graphicsLatencyMs.store (juce::jlimit (0.0f, 200.0f, ms));
+    updateLatency();
+}
+
+void RefDeckProcessor::updateLatency()
+{
+    const double sr = currentRate.load() > 0 ? currentRate.load() : 48000.0;
+    const int s = (int) std::lround (graphicsLatencyMs.load() * 0.001 * sr);
+    delaySamples.store (s);
+    if (getLatencySamples() != s) setLatencySamples (s);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -401,11 +533,12 @@ void RefDeckProcessor::startLoad (RefTrackPtr t)
 {
     double rate = currentRate.load();
     if (rate <= 0) rate = 48000.0;
-    t->state.store (RefTrack::Loading);
-    loader.addJob ([this, t, rate] { loadTrack (t, rate); });
+    const int gen = ++t->loadGeneration;
+    if (t->audio == nullptr) t->state.store (RefTrack::Loading);   // a reload keeps playing the old audio until the new one is ready
+    loader.addJob ([this, t, rate, gen] { if (gen == t->loadGeneration.load()) loadTrack (t, rate, gen); });
 }
 
-void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate)
+void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate, int gen)
 {
     auto fail = [this, &t] { t->state.store (RefTrack::Failed); sendChangeMessage(); };
 
@@ -419,47 +552,117 @@ void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate)
     t->isFloat = reader->usesFloatingPointData;
     t->fileBytes = t->file.getSize();
 
-    const auto srcLen = (int) std::min<juce::int64> (reader->lengthInSamples, (juce::int64) (kMaxSeconds * reader->sampleRate));
-    const int pad = 512;
-    juce::AudioBuffer<float> src (2, srcLen + pad);
-    src.clear();
-    if (! reader->read (&src, 0, srcLen, 0, true, true)) { fail(); return; }
-    if (reader->numChannels == 1) src.copyFrom (1, 0, src, 0, 0, srcLen);
-
-    auto out = std::make_unique<juce::AudioBuffer<float>>();
+    bool stream = shouldStream (*t);
+    if (stream && ! TrackAudio::cacheFolder().hasWriteAccess()) stream = false;   // no cache folder: keep it in RAM
+    const juce::int64 srcLen = std::min<juce::int64> (reader->lengthInSamples, (juce::int64) ((stream ? kMaxStreamSeconds : kMaxSeconds) * reader->sampleRate));
     const double ratio = reader->sampleRate / rate;
-    if (std::abs (ratio - 1.0) < 1e-9)
+    const bool same = std::abs (ratio - 1.0) < 1e-9;
+    const juce::int64 outLen = same ? srcLen : (juce::int64) std::floor ((double) srcLen / ratio);
+    if (outLen <= 0) { fail(); return; }
+    // the sinc interpolator delays its output by its base latency (in input samples): render extra and drop them
+    const int skip = same ? 0 : (int) std::lround (juce::WindowedSincInterpolator::getBaseLatency() / ratio);
+
+    auto out = std::make_unique<TrackAudio>();
+    out->length = outLen;
+    std::unique_ptr<juce::FileOutputStream> fileL, fileR;
+    juce::File cacheL, cacheR;
+    if (stream)
     {
-        out->setSize (2, srcLen);
-        for (int c = 0; c < 2; ++c) out->copyFrom (c, 0, src, c, 0, srcLen);
+        const auto stem = juce::String::toHexString (juce::Random::getSystemRandom().nextInt64());
+        cacheL = TrackAudio::cacheFolder().getChildFile (stem + "-L.f32");
+        cacheR = TrackAudio::cacheFolder().getChildFile (stem + "-R.f32");
+        fileL = std::make_unique<juce::FileOutputStream> (cacheL);
+        fileR = std::make_unique<juce::FileOutputStream> (cacheR);
+        if (fileL->failedToOpen() || fileR->failedToOpen())
+        {
+            fileL.reset(); fileR.reset(); cacheL.deleteFile(); cacheR.deleteFile();
+            stream = false;   // fall back to RAM
+        }
+    }
+    if (! stream)
+    {
+        out->ram = std::make_unique<juce::AudioBuffer<float>> (2, (int) outLen);
+    }
+
+    // decode and resample in chunks, so even long files never need the whole source in memory
+    constexpr int chunkOut = 65536;
+    const int chunkIn = (int) std::ceil (chunkOut * std::max (1.0, ratio)) + 64;
+    juce::AudioBuffer<float> inBuf (2, chunkIn), outBuf (2, chunkOut);
+    juce::WindowedSincInterpolator interp[2];
+    juce::int64 inPos = 0, produced = 0, written = 0;
+    const juce::int64 total = outLen + skip;
+    while (produced < total)
+    {
+        if (t->cancelLoad.load() || gen != t->loadGeneration.load()) { fileL.reset(); fileR.reset(); cacheL.deleteFile(); cacheR.deleteFile(); return; }
+        const int nOut = (int) std::min<juce::int64> (chunkOut, total - produced);
+        const int nIn = same ? nOut : (int) std::ceil (nOut * ratio) + 32;
+        inBuf.clear();
+        const int readable = (int) juce::jlimit<juce::int64> (0, nIn, srcLen - inPos);   // past the end stays silent
+        if (readable > 0 && ! reader->read (&inBuf, 0, readable, inPos, true, true)) { fileL.reset(); fileR.reset(); cacheL.deleteFile(); cacheR.deleteFile(); fail(); return; }
+        if (reader->numChannels == 1) inBuf.copyFrom (1, 0, inBuf, 0, 0, nIn);
+        if (same)
+        {
+            for (int c = 0; c < 2; ++c) outBuf.copyFrom (c, 0, inBuf, c, 0, nOut);
+            inPos += nOut;
+        }
+        else
+        {
+            const int used = interp[0].process (ratio, inBuf.getReadPointer (0), outBuf.getWritePointer (0), nOut);
+            interp[1].process (ratio, inBuf.getReadPointer (1), outBuf.getWritePointer (1), nOut);
+            inPos += used;
+        }
+        // drop the interpolator's start-up delay, keep the rest
+        const int from = (int) juce::jlimit<juce::int64> (0, nOut, skip - produced);
+        const int count = (int) std::min<juce::int64> (nOut - from, outLen - written);
+        if (count > 0)
+        {
+            if (stream)
+            {
+                fileL->write (outBuf.getReadPointer (0, from), (size_t) count * sizeof (float));
+                fileR->write (outBuf.getReadPointer (1, from), (size_t) count * sizeof (float));
+            }
+            else
+                for (int c = 0; c < 2; ++c) out->ram->copyFrom (c, (int) written, outBuf, c, from, count);
+            written += count;
+        }
+        produced += nOut;
+    }
+    if (stream)
+    {
+        fileL->flush(); fileR->flush();
+        const bool ok = ! fileL->getStatus().failed() && ! fileR->getStatus().failed();
+        fileL.reset(); fileR.reset();
+        if (ok)
+        {
+            out->mapL = std::make_unique<juce::MemoryMappedFile> (cacheL, juce::MemoryMappedFile::readOnly);
+            out->mapR = std::make_unique<juce::MemoryMappedFile> (cacheR, juce::MemoryMappedFile::readOnly);
+        }
+        // the mapping stays valid after the file is removed, and the disk space comes back when it's closed
+        cacheL.deleteFile(); cacheR.deleteFile();
+        if (! ok || out->mapL->getData() == nullptr || out->mapR->getData() == nullptr
+            || out->mapL->getSize() < (size_t) outLen * sizeof (float) || out->mapR->getSize() < (size_t) outLen * sizeof (float))
+        { fail(); return; }   // e.g. the disk is full
+        out->l = static_cast<const float*> (out->mapL->getData());
+        out->r = static_cast<const float*> (out->mapR->getData());
     }
     else
     {
-        // the sinc interpolator delays its output by algorithmicLatency input samples: render extra and skip them
-        const int outLen = (int) std::floor ((double) srcLen / ratio);
-        const int skip = (int) std::lround (juce::WindowedSincInterpolator::getBaseLatency() / ratio);
-        out->setSize (2, outLen);
-        std::vector<float> tmp ((size_t) (outLen + skip));
-        for (int c = 0; c < 2; ++c)
-        {
-            juce::WindowedSincInterpolator interp;
-            interp.process (ratio, src.getReadPointer (c), tmp.data(), outLen + skip);
-            out->copyFrom (c, 0, tmp.data() + skip, outLen);
-        }
+        out->l = out->ram->getReadPointer (0);
+        out->r = out->ram->getReadPointer (1);
     }
 
-    const int len = out->getNumSamples();
+    const juce::int64 len = out->length;
     if (t->thumbMin.empty())
     {
         const size_t np = (size_t) kThumbPoints;
         std::vector<float> mn (np, 0.0f), mx (np, 0.0f), lmn (np, 0.0f), lmx (np, 0.0f), rmn (np, 0.0f), rmx (np, 0.0f);
-        const float* l = out->getReadPointer (0);
-        const float* r = out->getReadPointer (1);
+        const float* l = out->l;
+        const float* r = out->r;
         for (int p = 0; p < kThumbPoints; ++p)
         {
-            const int s0 = (int) ((juce::int64) p * len / kThumbPoints), s1 = (int) ((juce::int64) (p + 1) * len / kThumbPoints);
+            const juce::int64 s0 = (juce::int64) p * len / kThumbPoints, s1 = (juce::int64) (p + 1) * len / kThumbPoints;
             float lo = 0, hi = 0, llo = 0, lhi = 0, rlo = 0, rhi = 0;
-            for (int s = s0; s < s1; ++s)
+            for (juce::int64 s = s0; s < s1; ++s)
             {
                 const float v = 0.5f * (l[s] + r[s]);
                 lo = std::min (lo, v); hi = std::max (hi, v);
@@ -474,16 +677,17 @@ void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate)
         t->thumbRMin = std::move (rmn); t->thumbRMax = std::move (rmx);
     }
 
-    const auto ld = analyseOffline (out->getReadPointer (0), out->getReadPointer (1), len, rate);
+    const auto ld = analyseOffline (out->l, out->r, len, rate);
     t->lufs.store (ld.integrated);
     t->truePeak.store (ld.truePeak);
     t->range.store (ld.range);
     t->lengthSec.store (len / rate);
     if (t->loopEndSec.load() <= 0.0) t->loopEndSec.store (len / rate);
 
-    std::unique_ptr<juce::AudioBuffer<float>> previous;
+    TrackAudioPtr previous;
     {
         std::lock_guard<std::mutex> lk (trackLock);
+        if (gen != t->loadGeneration.load()) return;   // a newer load (other rate or storage) replaces this one
         previous = std::move (t->audio);
         t->audio = std::move (out);
         t->rate = rate;
@@ -491,6 +695,88 @@ void RefDeckProcessor::loadTrack (RefTrackPtr t, double rate)
     }
     previous.reset(); // freed outside the lock
     sendChangeMessage();
+}
+
+// ---- disk streaming ----------------------------------------------------------------------------------------------
+bool RefDeckProcessor::shouldStream (const RefTrack& t) const
+{
+    const int s = t.storage.load();
+    return s == 2 || (s == 0 && streamFromDisk.load());
+}
+
+bool RefDeckProcessor::loadStreamPreference()
+{
+    if (auto xml = juce::XmlDocument::parse (appSettingsFile())) return xml->getBoolAttribute ("streamFromDisk", true);
+    return true;
+}
+
+void RefDeckProcessor::setStreamFromDisk (bool b)
+{
+    if (streamFromDisk.exchange (b) == b) return;
+    std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (appSettingsFile()));
+    if (xml == nullptr) xml = std::make_unique<juce::XmlElement> ("RefDeckSettings");
+    xml->setAttribute ("streamFromDisk", b);
+    appSettingsFile().getParentDirectory().createDirectory();
+    xml->writeTo (appSettingsFile());
+    for (auto& t : getTracksSnapshot())
+        if (t->storage.load() == 0 && t->state.load() == RefTrack::Ready) startLoad (t);
+}
+
+void RefDeckProcessor::setTrackStorage (int index, int storage)
+{
+    if (auto t = getTrack (index))
+    {
+        const bool was = shouldStream (*t);
+        t->storage.store (juce::jlimit (0, 2, storage));
+        if (shouldStream (*t) != was && t->state.load() == RefTrack::Ready) startLoad (t);
+    }
+}
+
+RefDeckProcessor::MemoryUse RefDeckProcessor::getMemoryUse()
+{
+    MemoryUse m;
+    std::lock_guard<std::mutex> lk (trackLock);
+    for (auto& t : tracks)
+        if (t->audio != nullptr)
+        {
+            if (t->audio->streamed()) { m.streamedBytes += t->audio->bytes(); ++m.streamed; }
+            else                      { m.ramBytes += t->audio->bytes(); ++m.inRam; }
+        }
+    return m;
+}
+
+void RefDeckProcessor::prefetchStreamedAudio()
+{
+    // touch one value per memory page around everywhere the selected reference may play next:
+    // the play position (ahead), the cue, the loop start and the sync start
+    // copy what's needed under the lock (microseconds), then read the pages without it so the audio thread never waits
+    RefTrackPtr t;
+    TrackAudioPtr audio;
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        const int sel = (int) pRefSelect->load() - 1;
+        if (sel < 0 || sel >= (int) tracks.size()) return;
+        t = tracks[(size_t) sel];
+        audio = t->audio;
+    }
+    if (t->state.load() != RefTrack::Ready || audio == nullptr || ! audio->streamed()) return;
+    const auto& a = *audio;
+    const double sr = t->rate;
+    volatile float sink = 0.0f;
+    auto touch = [&] (double fromSec, double toSec)
+    {
+        const juce::int64 s0 = juce::jlimit<juce::int64> (0, a.length, (juce::int64) (fromSec * sr));
+        const juce::int64 s1 = juce::jlimit<juce::int64> (0, a.length, (juce::int64) (toSec * sr));
+        for (juce::int64 i = s0; i < s1; i += 1024) sink = sink + a.l[i] + a.r[i];
+    };
+    const double now = (double) t->playPos.load() / sr;
+    touch (now - 0.5, now + 8.0);
+    touch (t->cueSec.load() - 0.2, t->cueSec.load() + 3.0);
+    if (t->loopOn.load()) touch (t->loopStartSec.load() - 0.2, t->loopStartSec.load() + 3.0);
+    const double start = t->useGlobalSync.load() ? syncStartSec.load() : t->syncStartSec.load();
+    const double syncPos = hostTimeSec.load() - start + t->cueSec.load();
+    touch (syncPos - 0.2, syncPos + 3.0);
+    juce::ignoreUnused (sink);
 }
 
 std::vector<RefTrackPtr> RefDeckProcessor::getTracksSnapshot()
@@ -519,6 +805,7 @@ void RefDeckProcessor::removeTrack (int index)
         std::lock_guard<std::mutex> lk (trackLock);
         if (index < 0 || index >= (int) tracks.size()) return;
         removed = tracks[(size_t) index];
+        removed->cancelLoad.store (true);
         tracks.erase (tracks.begin() + index);
     }
     if (index < sel) selectTrack (sel - 1);
@@ -676,6 +963,7 @@ void RefDeckProcessor::getStateInformation (juce::MemoryBlock& dest)
     settings.setProperty ("targetLufs", targetLufs.load(), nullptr);
     settings.setProperty ("syncStart", syncStartSec.load(), nullptr);
     settings.setProperty ("nudgeMs", nudgeMs.load(), nullptr);
+    settings.setProperty ("graphicsLatencyMs", graphicsLatencyMs.load(), nullptr);
     settings.setProperty ("revertToA", revertToAOnClose.load(), nullptr);
     settings.setProperty ("matchA", matchGainA.load(), nullptr);
     settings.setProperty ("resetOnTrack", resetAnalysisOnTrackChange.load(), nullptr);
@@ -711,6 +999,7 @@ void RefDeckProcessor::setStateInformation (const void* data, int size)
         targetLufs.store (settings.getProperty ("targetLufs", -14.0f));
         syncStartSec.store (settings.getProperty ("syncStart", 0.0));
         nudgeMs.store (settings.getProperty ("nudgeMs", 0.0f));
+        setGraphicsLatencyMs (settings.getProperty ("graphicsLatencyMs", 0.0f));
         revertToAOnClose.store (settings.getProperty ("revertToA", false));
         matchGainA.store (settings.getProperty ("matchA", 0.0f));
         resetAnalysisOnTrackChange.store (settings.getProperty ("resetOnTrack", false));
@@ -749,6 +1038,7 @@ juce::ValueTree RefDeckProcessor::tracksToTree (const juce::File& relativeTo)
         c.setProperty ("match", t->matchGainDb.load(), nullptr);
         c.setProperty ("mode", t->playMode.load(), nullptr);
         c.setProperty ("globalSync", t->useGlobalSync.load(), nullptr);
+        if (t->storage.load() != 0) c.setProperty ("storage", t->storage.load(), nullptr);
         c.setProperty ("syncStart", t->syncStartSec.load(), nullptr);
         tracksTree.appendChild (c, nullptr);
     }
@@ -781,6 +1071,7 @@ void RefDeckProcessor::loadTracksFromTree (const juce::ValueTree& tracksTree, co
         t->matchGainDb.store (c.getProperty ("match", 0.0f));
         t->playMode.store (juce::jlimit (0, 3, (int) c.getProperty ("mode", (int) pPlayMode->load())));
         t->useGlobalSync.store (c.getProperty ("globalSync", true));
+        t->storage.store (juce::jlimit (0, 2, (int) c.getProperty ("storage", 0)));
         t->syncStartSec.store (c.getProperty ("syncStart", 0.0));
         fresh.push_back (t);
     }
@@ -790,6 +1081,7 @@ void RefDeckProcessor::loadTracksFromTree (const juce::ValueTree& tracksTree, co
         old.swap (tracks);
         tracks = fresh;
     }
+    for (auto& t : old) t->cancelLoad.store (true);
     old.clear();
     for (auto& t : fresh)
     {
@@ -853,6 +1145,7 @@ void RefDeckProcessor::saveUserDefaults()
     s->setAttribute ("matchMode", matchMode.load());
     s->setAttribute ("targetLufs", targetLufs.load());
     s->setAttribute ("nudgeMs", nudgeMs.load());
+    s->setAttribute ("graphicsLatencyMs", graphicsLatencyMs.load());
     s->setAttribute ("revertToA", revertToAOnClose.load());
     s->setAttribute ("resetOnTrack", resetAnalysisOnTrackChange.load());
     if (auto ui = uiState.createXml()) d->addChildElement (ui.release());
@@ -891,6 +1184,7 @@ void RefDeckProcessor::applyUserDefaults()
         matchMode.store (s->getIntAttribute ("matchMode", matchMode.load()));
         targetLufs.store ((float) s->getDoubleAttribute ("targetLufs", targetLufs.load()));
         nudgeMs.store ((float) s->getDoubleAttribute ("nudgeMs", nudgeMs.load()));
+        setGraphicsLatencyMs ((float) s->getDoubleAttribute ("graphicsLatencyMs", graphicsLatencyMs.load()));
         revertToAOnClose.store (s->getBoolAttribute ("revertToA", revertToAOnClose.load()));
         resetAnalysisOnTrackChange.store (s->getBoolAttribute ("resetOnTrack", resetAnalysisOnTrackChange.load()));
     }
@@ -1040,6 +1334,7 @@ void RefDeckProcessor::replaceTrackFile (int index, const juce::File& f, bool ke
         t->matchGainDb.store (old->matchGainDb.load());
         t->playMode.store (old->playMode.load());
         t->useGlobalSync.store (old->useGlobalSync.load());
+        t->storage.store (old->storage.load());
         t->syncStartSec.store (old->syncStartSec.load());
     }
     {

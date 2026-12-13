@@ -9,6 +9,7 @@
 #include "UI/Panels.h"
 #include "UI/PlaybackView.h"
 #include "UI/MissingFiles.h"
+#include "UI/AlignPanel.h"
 
 class RefDeckEditor : public juce::AudioProcessorEditor,
                       public juce::FileDragAndDropTarget,
@@ -16,6 +17,7 @@ class RefDeckEditor : public juce::AudioProcessorEditor,
                       private juce::ChangeListener
 {
 public:
+    void openAlignPanel();
     explicit RefDeckEditor (RefDeckProcessor&);
     ~RefDeckEditor() override;
 
@@ -98,6 +100,7 @@ private:
     juce::Slider compactFaderA, compactFaderB;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> compactAttA, compactAttB;
     MissingFilesPanel missingPanel { proc };
+    AlignPanel alignPanel { proc };
     int shownMissingGen = 0;
     int lastPageParam = -1, lastSizeParam = -1, lastCompactParam = -1;
     void askReplace (int row, const juce::File& f);

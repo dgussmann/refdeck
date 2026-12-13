@@ -3,7 +3,32 @@
 #include <atomic>
 #include <memory>
 
-// One reference track held in RAM at the host sample rate.
+// A reference's audio at the host sample rate: held in RAM, or streamed from a disk cache (memory-mapped,
+// so only the part being played needs to be in memory and macOS can drop the rest at any time).
+struct TrackAudio
+{
+    std::unique_ptr<juce::AudioBuffer<float>> ram;
+    std::unique_ptr<juce::MemoryMappedFile> mapL, mapR;
+    const float* l = nullptr;
+    const float* r = nullptr;
+    juce::int64 length = 0;
+    bool streamed() const { return mapL != nullptr; }
+    juce::int64 bytes() const { return length * 2 * (juce::int64) sizeof (float); }
+
+    static juce::File cacheFolder()
+    {
+       #if JUCE_MAC
+        auto d = juce::File ("~/Library/Caches/RefDeck");
+       #else
+        auto d = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("RefDeck Cache");
+       #endif
+        d.createDirectory();
+        return d;
+    }
+};
+using TrackAudioPtr = std::shared_ptr<TrackAudio>;   // the prefetch thread holds a copy while it reads
+
+// One reference track at the host sample rate (in RAM or streamed from disk).
 struct RefTrack
 {
     enum State { Loading = 0, Ready = 1, Failed = 2 };
@@ -13,7 +38,7 @@ struct RefTrack
     int id = 0;
 
     // Written by the loader while holding the processor's track lock; read by the audio thread under that lock.
-    std::unique_ptr<juce::AudioBuffer<float>> audio;
+    TrackAudioPtr audio;
     double rate = 0.0;
 
     std::atomic<int> state { Loading };
@@ -55,6 +80,11 @@ struct RefTrack
     std::atomic<bool> loopOn { false };
     std::atomic<float> matchGainDb { 0.0f };   // the track's gain: set by Match, or by hand (+-24 dB)
     std::atomic<int> playMode { 0 };            // this track's playback mode (PlayMode)
+
+    // Storage: 0 = follow the global setting, 1 = keep in RAM, 2 = stream from disk
+    std::atomic<int> storage { 0 };
+    std::atomic<bool> cancelLoad { false };
+    std::atomic<int> loadGeneration { 0 };     // set when the track is removed or the plugin closes
 
     // Sync mode start offset: either this track's own, or the shared Global offset
     std::atomic<bool> useGlobalSync { true };

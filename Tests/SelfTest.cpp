@@ -5,6 +5,8 @@
 #include "Dsp/Bands.h"
 #include "Dsp/Monitor.h"
 #include "Dsp/MusicalTime.h"
+#include "Dsp/Align.h"
+#include <random>
 #include <cstdio>
 #include <vector>
 
@@ -230,6 +232,27 @@ int main()
         check (b.bar == 17 && b.beat == 3 && b.sixteenth == 4 && std::abs (b.ms - 12.0) < 0.01, "bars/beats round trip 17.3.4 +12 ms @ 124", b.ms);
         b = secondsToBarsBeats (3.0, 120, 6, 8); // 6/8: beat = eighth note, 6 per bar = 3 quarters = 1.5 s
         check (b.bar == 3 && b.beat == 1, "6/8 bar length", b.bar);
+    }
+    {   // alignment: B ahead, behind, inverted, unrelated
+        std::mt19937 g (3);
+        std::uniform_real_distribution<float> u (-1.0f, 1.0f);
+        const int n = 96000, total = n + 4000;
+        std::vector<float> src (total), other (total);
+        for (auto& v : src) v = u (g);
+        for (auto& v : other) v = u (g);
+        auto test = [&] (int d, float sign, const char* name, bool expectFound, const std::vector<float>& bSrc)
+        {
+            // a[i] = src[i + 2000], b[i] = src[i + 2000 + d]  ->  B plays d samples ahead
+            std::vector<float> a (n), b (n);
+            for (int i = 0; i < n; ++i) { a[(size_t) i] = src[(size_t) (i + 2000)]; b[(size_t) i] = sign * bSrc[(size_t) (i + 2000 + d)]; }
+            auto r = findAlignment (a.data(), b.data(), n, 12000);
+            check (r.found == expectFound && (! expectFound || (r.lag == d && (r.correlation > 0) == (sign > 0))), name, r.lag);
+        };
+        test (137, 1.0f, "align: B 137 samples ahead", true, src);
+        test (-1500, 1.0f, "align: B 1500 samples behind", true, src);
+        test (0, 1.0f, "align: already aligned", true, src);
+        test (42, -1.0f, "align: polarity-inverted B found", true, src);
+        test (0, 1.0f, "align: unrelated audio is not a match", false, other);
     }
     std::printf ("\n%s (%d failure%s)\n", failures ? "SELF-TEST FAILED" : "ALL TESTS PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;

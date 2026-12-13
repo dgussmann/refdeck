@@ -63,7 +63,8 @@ public:
             else
             {
                 info = Theme::formatLufs (t.lufs.load()) + " LUFS   " + Theme::formatDb (t.truePeak.load()) + " dBTP   " + Theme::formatTime (t.lengthSec.load())
-                       + "   " + modeNames[juce::jlimit (0, 3, t.playMode.load())];
+                       + "   " + modeNames[juce::jlimit (0, 3, t.playMode.load())]
+                       + (t.storage.load() == 1 ? "   RAM" : t.storage.load() == 2 ? "   Disk" : "");
                 g.setColour (Theme::textDim);
             }
             g.drawText (info, r, juce::Justification::topLeft, true);
@@ -161,6 +162,11 @@ private:
         m.addItem (6, tr->file.existsAsFile() ? "Replace file..." : "Locate missing file...");
         m.addItem (5, "Reset gain to 0 dB");
         m.addItem (7, "Clear track settings (cues, loop, gain, mode)");
+        juce::PopupMenu storage;
+        storage.addItem (40, juce::String ("Follow Settings (") + (proc.streamFromDisk.load() ? "stream from disk)" : "RAM)"), true, tr->storage.load() == 0);
+        storage.addItem (41, "Keep in RAM", true, tr->storage.load() == 1);
+        storage.addItem (42, "Stream from disk", true, tr->storage.load() == 2);
+        m.addSubMenu ("Storage", storage);
         m.addSeparator();
         m.addItem (4, "Remove");
         m.showMenuAsync (juce::PopupMenu::Options(), [this, r] (int res)
@@ -174,6 +180,7 @@ private:
             if (res == 7) proc.clearTrackSettings (r);
             if (res >= 20 && res < 24) proc.setTrackPlayMode (r, (PlayMode) (res - 20));
             if (res == 30) proc.applyPlayModeToAll();
+            if (res >= 40 && res <= 42) proc.setTrackStorage (r, res - 40);
             if (res == 6 && onReplace) onReplace (r);
             refresh();
         });

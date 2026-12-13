@@ -266,6 +266,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     compactAttB = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::levelB, compactFaderB);
     addChildComponent (compactCues);
     addChildComponent (missingPanel);
+    addChildComponent (alignPanel);
     missingPanel.onClose = [this] { trackList.refresh(); };
     trackList.onLocateMissing = [this] { missingPanel.setBounds (getLocalBounds()); missingPanel.open(); };
     trackList.onReplace = [this] (int row) { chooseReplacement (row); };
@@ -330,6 +331,7 @@ void RefDeckEditor::paintOverChildren (juce::Graphics& g)
 void RefDeckEditor::resized()
 {
     missingPanel.setBounds (getLocalBounds());
+    alignPanel.setBounds (getLocalBounds());
     auto r = getLocalBounds();
     if (compact)
     {
@@ -671,8 +673,30 @@ void RefDeckEditor::showSettingsMenu()
     juce::PopupMenu nudge;
     for (int i = 0; i < (int) std::size (kNudges); ++i)
         nudge.addItem (200 + i, (kNudges[i] > 0 ? "+" : "") + juce::String (juce::roundToInt (kNudges[i])) + " ms", true, std::abs (proc.nudgeMs.load() - kNudges[i]) < 0.01f);
-    m.addSubMenu ("Sync offset / delay compensation (" + juce::String (juce::roundToInt (proc.nudgeMs.load())) + " ms)", nudge);
+    nudge.addSeparator();
+    nudge.addItem (220, "Align window (sample-accurate, find automatically)...");
+    m.addSubMenu ("Sync offset / delay compensation (" + juce::String (proc.getNudgeSamples()) + " samples)", nudge);
+    m.addItem (221, "Align window...");
+    juce::PopupMenu gl;
+    const float kGl[] = { 0, 10, 20, 30, 40, 50, 75, 100, 150 };
+    for (int i = 0; i < (int) std::size (kGl); ++i)
+        gl.addItem (230 + i, kGl[i] == 0 ? juce::String ("Off") : juce::String (juce::roundToInt (kGl[i])) + " ms", true, std::abs (proc.graphicsLatencyMs.load() - kGl[i]) < 0.01f);
+    gl.addSeparator();
+    gl.addItem (229, "Delays what you hear so it lines up with the graphs (Ableton compensates)", false, false);
+    m.addSubMenu ("Graphics latency (" + (proc.graphicsLatencyMs.load() > 0 ? juce::String (juce::roundToInt (proc.graphicsLatencyMs.load())) + " ms" : juce::String ("off")) + ")", gl);
     m.addSeparator();
+    {
+        const auto mu = proc.getMemoryUse();
+        auto mb = [] (juce::int64 b) { return juce::String (juce::roundToInt ((double) b / (1024.0 * 1024.0))) + " MB"; };
+        juce::PopupMenu st;
+        st.addItem (510, "Stream from disk (uses little memory)", true, proc.streamFromDisk.load());
+        st.addItem (511, "Load into RAM", true, ! proc.streamFromDisk.load());
+        st.addSeparator();
+        st.addItem (512, "In RAM: " + juce::String (mu.inRam) + " tracks, " + mb (mu.ramBytes), false, false);
+        st.addItem (513, "Streamed: " + juce::String (mu.streamed) + " tracks, " + mb (mu.streamedBytes) + " on disk", false, false);
+        st.addItem (514, "Right-click a track to override it", false, false);
+        m.addSubMenu (juce::String ("Reference storage (") + (proc.streamFromDisk.load() ? "disk" : "RAM") + ")", st);
+    }
     juce::PopupMenu sizes;
     const char* sizeNames[] = { "S", "M", "L", "XL" };
     for (int i = 0; i < 4; ++i) sizes.addItem (300 + i, sizeNames[i], true, uiSize == i && ! compact);
@@ -701,6 +725,8 @@ void RefDeckEditor::showSettingsMenu()
             if (matchModeBox.getSelectedItemIndex() == (int) refdeck::MatchMode::Target && std::abs (proc.getStoredMatchGainA()) > 0.001f) doMatch();
         }
         if (r >= 200 && r < 200 + (int) std::size (kNudges)) proc.nudgeMs.store (kNudges[r - 200]);
+        if (r == 220 || r == 221) openAlignPanel();
+        if (r >= 230 && r < 239) { const float kGl[] = { 0, 10, 20, 30, 40, 50, 75, 100, 150 }; proc.setGraphicsLatencyMs (kGl[r - 230]); }
         if (r >= 300 && r < 304) { if (compact) setCompact (false); setUiSize (r - 300); }
         if (r >= 400 && r <= 402) { analyser.setFftOrder (12 + (r - 400)); saveUiState(); }
         if (r == 410) editMultiBandEdges();
@@ -709,7 +735,15 @@ void RefDeckEditor::showSettingsMenu()
                             "New RefDeck instances will start with these settings: page, sync mode, match mode and target, filter slope/type/width, "
                             "meter zoom, window size, analysis options and layouts. Sessions you already saved keep their own settings."); }
         if (r == 501) RefDeckProcessor::clearUserDefaults();
+        if (r == 510 || r == 511) proc.setStreamFromDisk (r == 510);
     });
+}
+
+void RefDeckEditor::openAlignPanel()
+{
+    if (compact) setCompact (false);
+    alignPanel.setBounds (getLocalBounds());
+    alignPanel.open();
 }
 
 void RefDeckEditor::setUiSize (int i)
