@@ -33,6 +33,11 @@ RefDeckProcessor::RefDeckProcessor()
     pMonitorMode= apvts.getRawParameterValue (ParamIDs::monitorMode);
     pSwapLR     = apvts.getRawParameterValue (ParamIDs::swapLR);
     pMatchAll   = apvts.getRawParameterValue (ParamIDs::matchAll);
+    pSoloInPlace= apvts.getRawParameterValue (ParamIDs::soloInPlace);
+    for (auto id : { ParamIDs::playMode, ParamIDs::refSelect, ParamIDs::matchSelectedTrig, ParamIDs::matchAllTrig,
+                     ParamIDs::cueSelect, ParamIDs::trackGain, ParamIDs::filterPreset })
+        apvts.addParameterListener (id, this);
+    startTimer (700); // a new instance with no session state may load the default reference set
 
     meterA.prepare (48000.0);
     meterB.prepare (48000.0);
@@ -42,6 +47,12 @@ RefDeckProcessor::RefDeckProcessor()
 
 RefDeckProcessor::~RefDeckProcessor()
 {
+    stopTimer();
+    cancelPendingUpdate();
+    for (auto id : { ParamIDs::playMode, ParamIDs::refSelect, ParamIDs::matchSelectedTrig, ParamIDs::matchAllTrig,
+                     ParamIDs::cueSelect, ParamIDs::trackGain, ParamIDs::filterPreset })
+        apvts.removeParameterListener (id, this);
+    if (archiveThread != nullptr) archiveThread->stopThread (10000);
     loader.removeAllJobs (true, 20000);
 }
 
@@ -73,6 +84,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout RefDeckProcessor::createLayo
                                                    StringArray { "Stereo", "Mono", "Left", "Right", "Sides" }, 0));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::swapLR, 1 }, "Swap L/R", false));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::matchAll, 1 }, "Match all references", true));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::matchSelectedTrig, 1 }, "Loudness match (selected track)", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::matchAllTrig, 1 }, "Loudness match all", false));
+    l.add (std::make_unique<AudioParameterInt>  (ParameterID { ParamIDs::cueSelect, 1 }, "Select cue (selected track)", 1, 4, 1));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::trackGain, 1 }, "Track gain (selected track)",
+                                                  NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f, AudioParameterFloatAttributes().withLabel ("dB")));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::pageSelect, 1 }, "Select page", pageParamNames(), 1));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::meterZoom, 1 }, "Meter zoom", false));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::compactMode, 1 }, "Compact view", false));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::uiSize, 1 }, "Window size", StringArray { "S", "M", "L", "XL" }, 1));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::soloInPlace, 1 }, "Solo in place (L / R)", false));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::filterPreset, 1 }, "Filter preset",
+                                                   StringArray { "None", "Sub", "Bass", "Low Mid", "Mid", "High", "Spot" }, 0));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::zoomLink, 1 }, "Filter zoom lock", false));
     return l;
 }
 
@@ -323,11 +347,13 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     // ---- monitor mode (mono / L / R / sides / swap) and listening filter ----
     if (R != L)
     {
-        monitor.process (L, R, n, (MonitorMode) juce::jlimit (0, 4, (int) pMonitorMode->load()), pSwapLR->load() > 0.5f);
+        monitor.process (L, R, n, (MonitorMode) juce::jlimit (0, 4, (int) pMonitorMode->load()), pSwapLR->load() > 0.5f, pSoloInPlace->load() > 0.5f);
         filter.process (L, R, n, pFilterFreq->load(), pFilterWidth->load(), getFilterSlopeDb(),
                         pFilterOn->load() > 0.5f, (FilterType) juce::jlimit (0, 2, (int) pFilterType->load()));
     }
 
+    outRmsL.store (buffer.getRMSLevel (0, 0, n));
+    outRmsR.store (buffer.getNumChannels() > 1 ? buffer.getRMSLevel (1, 0, n) : buffer.getRMSLevel (0, 0, n));
     const float pl = buffer.getMagnitude (0, 0, n);
     const float pr = buffer.getNumChannels() > 1 ? buffer.getMagnitude (1, 0, n) : pl;
     outPeakL.store (std::max (outPeakL.load(), pl));
@@ -341,6 +367,7 @@ RefTrackPtr RefDeckProcessor::makeTrack (const juce::File& f)
     t->file = f;
     t->name = f.getFileNameWithoutExtension();
     t->id = nextTrackId++;
+    t->playMode.store (juce::jlimit (0, 3, (int) pPlayMode->load()));
     return t;
 }
 
@@ -585,15 +612,18 @@ void RefDeckProcessor::requestSeek (double seconds)
 
 void RefDeckProcessor::setSyncStartHere() { syncStartSec.store (hostTimeSec.load()); }
 
-bool RefDeckProcessor::applyMatch()
+bool RefDeckProcessor::applyMatch() { return applyMatch (isMatchAll()); }
+
+bool RefDeckProcessor::applyMatch (bool all)
 {
     auto snap = getTracksSnapshot();
     std::vector<float> ref;
     for (auto& t : snap) ref.push_back (t->state.load() == RefTrack::Ready ? t->lufs.load() : -100.0f);
-    const auto r = computeMatch ((MatchMode) matchMode.load(), meterA.getIntegrated(), ref, getSelectedIndex(), targetLufs.load(), isMatchAll());
+    const auto r = computeMatch ((MatchMode) matchMode.load(), meterA.getIntegrated(), ref, getSelectedIndex(), targetLufs.load(), all);
     if (! r.ok) return false;
     matchGainA.store (r.mixGainDb);
     for (size_t i = 0; i < snap.size(); ++i) if (r.applies[i]) snap[i]->matchGainDb.store (r.refGainDb[i]);
+    syncParamsFromSelectedTrack();
     sendChangeMessage();
     return true;
 }
@@ -614,22 +644,7 @@ void RefDeckProcessor::editorClosing()
 void RefDeckProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto state = apvts.copyState();
-    juce::ValueTree tracksTree ("Tracks");
-    for (auto& t : getTracksSnapshot())
-    {
-        juce::ValueTree c ("Track");
-        c.setProperty ("path", t->file.getFullPathName(), nullptr);
-        c.setProperty ("cue", t->cueSec.load(), nullptr);
-        juce::StringArray cues;
-        for (int k = 0; k < RefTrack::kCues; ++k) cues.add (juce::String (t->cues[k].load(), 4));
-        c.setProperty ("cues", cues.joinIntoString (","), nullptr);
-        c.setProperty ("activeCue", t->activeCue.load(), nullptr);
-        c.setProperty ("loopStart", t->loopStartSec.load(), nullptr);
-        c.setProperty ("loopEnd", t->loopEndSec.load(), nullptr);
-        c.setProperty ("loopOn", t->loopOn.load(), nullptr);
-        c.setProperty ("match", t->matchGainDb.load(), nullptr);
-        tracksTree.appendChild (c, nullptr);
-    }
+    auto tracksTree = tracksToTree();
     juce::ValueTree settings ("Settings");
     settings.setProperty ("matchMode", matchMode.load(), nullptr);
     settings.setProperty ("targetLufs", targetLufs.load(), nullptr);
@@ -637,6 +652,9 @@ void RefDeckProcessor::getStateInformation (juce::MemoryBlock& dest)
     settings.setProperty ("nudgeMs", nudgeMs.load(), nullptr);
     settings.setProperty ("revertToA", revertToAOnClose.load(), nullptr);
     settings.setProperty ("matchA", matchGainA.load(), nullptr);
+    settings.setProperty ("resetOnTrack", resetAnalysisOnTrackChange.load(), nullptr);
+    settings.setProperty ("setName", currentSetName, nullptr);
+    settings.setProperty ("setFile", currentSetFile.getFullPathName(), nullptr);
     state.appendChild (tracksTree, nullptr);
     state.appendChild (settings, nullptr);
     if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
@@ -669,27 +687,71 @@ void RefDeckProcessor::setStateInformation (const void* data, int size)
         nudgeMs.store (settings.getProperty ("nudgeMs", 0.0f));
         revertToAOnClose.store (settings.getProperty ("revertToA", false));
         matchGainA.store (settings.getProperty ("matchA", 0.0f));
+        resetAnalysisOnTrackChange.store (settings.getProperty ("resetOnTrack", false));
+        currentSetName = settings.getProperty ("setName").toString();
+        currentSetFile = juce::File (settings.getProperty ("setFile").toString());
     }
     if (ui.isValid()) uiState = ui;
 
+    stateWasSet = true;
+    loadTracksFromTree (tracksTree);
+}
+
+juce::AudioProcessorEditor* RefDeckProcessor::createEditor() { return new RefDeckEditor (*this); }
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new RefDeckProcessor(); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tracks <-> ValueTree (sessions and reference sets)
+juce::ValueTree RefDeckProcessor::tracksToTree (const juce::File& relativeTo)
+{
+    juce::ValueTree tracksTree ("Tracks");
+    for (auto& t : getTracksSnapshot())
+    {
+        juce::ValueTree c ("Track");
+        c.setProperty ("path", t->file.getFullPathName(), nullptr);
+        if (relativeTo != juce::File())
+            c.setProperty ("rel", t->file.getRelativePathFrom (relativeTo.getParentDirectory()), nullptr);
+        c.setProperty ("cue", t->cueSec.load(), nullptr);
+        juce::StringArray cues;
+        for (int k = 0; k < RefTrack::kCues; ++k) cues.add (juce::String (t->cues[k].load(), 4));
+        c.setProperty ("cues", cues.joinIntoString (","), nullptr);
+        c.setProperty ("activeCue", t->activeCue.load(), nullptr);
+        c.setProperty ("loopStart", t->loopStartSec.load(), nullptr);
+        c.setProperty ("loopEnd", t->loopEndSec.load(), nullptr);
+        c.setProperty ("loopOn", t->loopOn.load(), nullptr);
+        c.setProperty ("match", t->matchGainDb.load(), nullptr);
+        c.setProperty ("mode", t->playMode.load(), nullptr);
+        tracksTree.appendChild (c, nullptr);
+    }
+    return tracksTree;
+}
+
+void RefDeckProcessor::loadTracksFromTree (const juce::ValueTree& tracksTree, const juce::File& relativeTo)
+{
     std::vector<RefTrackPtr> fresh;
     for (auto c : tracksTree)
     {
         juce::File f (c.getProperty ("path").toString());
+        // an archived or moved set: try the path relative to the set file
+        if (! f.existsAsFile() && relativeTo != juce::File() && c.hasProperty ("rel"))
+        {
+            auto rel = relativeTo.getParentDirectory().getChildFile (c.getProperty ("rel").toString());
+            if (rel.existsAsFile()) f = rel;
+        }
         auto t = makeTrack (f);
         t->cueSec.store (c.getProperty ("cue", 0.0));
-        {
-            auto cues = juce::StringArray::fromTokens (c.getProperty ("cues").toString(), ",", "");
-            if (cues.size() == RefTrack::kCues)
-                for (int k = 0; k < RefTrack::kCues; ++k) t->cues[k].store (cues[k].getDoubleValue());
-            else
-                t->cues[0].store (t->cueSec.load());   // sessions from before multiple cues
-            t->activeCue.store (juce::jlimit (0, RefTrack::kCues - 1, (int) c.getProperty ("activeCue", 0)));
-        }
+        auto cues = juce::StringArray::fromTokens (c.getProperty ("cues").toString(), ",", "");
+        if (cues.size() == RefTrack::kCues)
+            for (int k = 0; k < RefTrack::kCues; ++k) t->cues[k].store (cues[k].getDoubleValue());
+        else
+            t->cues[0].store (t->cueSec.load());   // sessions from before multiple cues
+        t->activeCue.store (juce::jlimit (0, RefTrack::kCues - 1, (int) c.getProperty ("activeCue", 0)));
         t->loopStartSec.store (c.getProperty ("loopStart", 0.0));
         t->loopEndSec.store (c.getProperty ("loopEnd", 0.0));
         t->loopOn.store (c.getProperty ("loopOn", false));
         t->matchGainDb.store (c.getProperty ("match", 0.0f));
+        t->playMode.store (juce::jlimit (0, 3, (int) c.getProperty ("mode", (int) pPlayMode->load())));
         fresh.push_back (t);
     }
     std::vector<RefTrackPtr> old;
@@ -704,9 +766,291 @@ void RefDeckProcessor::setStateInformation (const void* data, int size)
         if (t->file.existsAsFile()) startLoad (t);
         else t->state.store (RefTrack::Failed);
     }
+    ++missingGeneration;
+    pendingTrackChange.store (true);
+    triggerAsyncUpdate();
     sendChangeMessage();
 }
 
-juce::AudioProcessorEditor* RefDeckProcessor::createEditor() { return new RefDeckEditor (*this); }
+juce::File RefDeckProcessor::setsFolder()
+{
+    auto d = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("RefDeck").getChildFile ("Reference Sets");
+    d.createDirectory();
+    return d;
+}
 
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new RefDeckProcessor(); }
+juce::File RefDeckProcessor::appSettingsFile()
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("RefDeck").getChildFile ("Settings.xml");
+}
+
+bool RefDeckProcessor::loadDefaultSetInNewInstances()
+{
+    if (auto xml = juce::XmlDocument::parse (appSettingsFile())) return xml->getBoolAttribute ("loadDefaultSet", false);
+    return false;
+}
+
+void RefDeckProcessor::setLoadDefaultSetInNewInstances (bool b)
+{
+    std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (appSettingsFile()));
+    if (xml == nullptr) xml = std::make_unique<juce::XmlElement> ("RefDeckSettings");
+    xml->setAttribute ("loadDefaultSet", b);
+    appSettingsFile().getParentDirectory().createDirectory();
+    xml->writeTo (appSettingsFile());
+}
+
+bool RefDeckProcessor::saveSet (const juce::File& f)
+{
+    juce::ValueTree set ("RefDeckSet");
+    set.setProperty ("name", f.getFileNameWithoutExtension(), nullptr);
+    set.appendChild (tracksToTree (f), nullptr);
+    f.getParentDirectory().createDirectory();
+    auto xml = set.createXml();
+    if (xml == nullptr || ! xml->writeTo (f)) return false;
+    currentSetName = f.getFileNameWithoutExtension();
+    currentSetFile = f;
+    sendChangeMessage();
+    return true;
+}
+
+bool RefDeckProcessor::loadSet (const juce::File& f)
+{
+    auto xml = juce::XmlDocument::parse (f);
+    if (xml == nullptr) return false;
+    auto set = juce::ValueTree::fromXml (*xml);
+    auto tracksTree = set.getChildWithName ("Tracks");
+    if (! set.hasType ("RefDeckSet") || ! tracksTree.isValid()) return false;
+    currentSetName = f.getFileNameWithoutExtension();
+    currentSetFile = f;
+    loadTracksFromTree (tracksTree, f);
+    selectTrack (0);
+    return true;
+}
+
+// Copies every reference into <dest>/Audio and writes a set file next to it, on a background thread.
+void RefDeckProcessor::archiveSet (const juce::File& destFolder, std::function<void (juce::String)> onDone)
+{
+    if (archiving.exchange (true)) return;
+    if (archiveThread != nullptr) archiveThread->stopThread (5000);
+
+    struct Job { juce::File src; juce::String name; };
+    std::vector<Job> jobs;
+    for (auto& t : getTracksSnapshot()) jobs.push_back ({ t->file, t->name });
+    auto tracksTree = tracksToTree();
+    const juce::String setName = currentSetName.isNotEmpty() ? currentSetName : juce::String ("RefDeck set");
+
+    struct ArchiveThread : juce::Thread
+    {
+        ArchiveThread (RefDeckProcessor& p, juce::File d, std::vector<Job> j, juce::ValueTree t, juce::String n, std::function<void (juce::String)> cb)
+            : juce::Thread ("RefDeck archive"), proc (p), dest (d), jobs (std::move (j)), tree (t), setName (n), done (std::move (cb)) {}
+
+        void run() override
+        {
+            auto audio = dest.getChildFile ("Audio");
+            audio.createDirectory();
+            int copied = 0, missing = 0;
+            for (size_t i = 0; i < jobs.size() && ! threadShouldExit(); ++i)
+            {
+                const auto status = "Archiving " + juce::String ((int) i + 1) + " of " + juce::String ((int) jobs.size()) + "...";
+                juce::MessageManager::callAsync ([&p = proc, status] { p.archiveStatus = status; p.sendChangeMessage(); });
+                auto target = audio.getChildFile (jobs[i].src.getFileName());
+                if (target.exists() && target != jobs[i].src) target = target.getNonexistentSibling();
+                if (jobs[i].src.existsAsFile() && jobs[i].src.copyFileTo (target))
+                {
+                    tree.getChild ((int) i).setProperty ("path", target.getFullPathName(), nullptr);
+                    ++copied;
+                }
+                else ++missing;
+            }
+            auto setFile = dest.getChildFile (juce::File::createLegalFileName (setName) + ".refdeckset");
+            for (auto c : tree)
+                c.setProperty ("rel", juce::File (c.getProperty ("path").toString()).getRelativePathFrom (dest), nullptr);
+            juce::ValueTree set ("RefDeckSet");
+            set.setProperty ("name", setName, nullptr);
+            set.appendChild (tree, nullptr);
+            if (auto xml = set.createXml()) xml->writeTo (setFile);
+            const auto msg = "Archived " + juce::String (copied) + " file" + (copied == 1 ? "" : "s") + (missing > 0 ? ", " + juce::String (missing) + " missing" : juce::String());
+            auto cb = done;
+            juce::MessageManager::callAsync ([&p = proc, msg, cb, setFile]
+            {
+                p.archiving.store (false);
+                p.archiveStatus.clear();
+                p.sendChangeMessage();
+                setFile.revealToUser();
+                if (cb) cb (msg);
+            });
+        }
+
+        RefDeckProcessor& proc;
+        juce::File dest;
+        std::vector<Job> jobs;
+        juce::ValueTree tree;
+        juce::String setName;
+        std::function<void (juce::String)> done;
+    };
+
+    archiveThread = std::make_unique<ArchiveThread> (*this, destFolder, std::move (jobs), tracksTree, setName, std::move (onDone));
+    archiveThread->startThread();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Per-track settings
+void RefDeckProcessor::setTrackPlayMode (int index, PlayMode m)
+{
+    if (auto t = getTrack (index)) t->playMode.store ((int) m);
+    if (index == getSelectedIndex()) syncParamsFromSelectedTrack();
+}
+
+void RefDeckProcessor::applyPlayModeToAll()
+{
+    const int m = juce::jlimit (0, 3, (int) pPlayMode->load());
+    for (auto& t : getTracksSnapshot()) t->playMode.store (m);
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::clearTrackSettings (int index)
+{
+    auto t = getTrack (index);
+    if (t == nullptr) return;
+    t->cues[0].store (0.0);
+    for (int k = 1; k < RefTrack::kCues; ++k) t->cues[k].store (-1.0);
+    t->activeCue.store (0);
+    t->cueSec.store (0.0);
+    t->loopOn.store (false);
+    t->loopStartSec.store (0.0);
+    t->loopEndSec.store (t->lengthSec.load());
+    t->matchGainDb.store (0.0f);
+    t->playMode.store (juce::jlimit (0, 3, (int) pPlayMode->load()));
+    if (index == getSelectedIndex()) syncParamsFromSelectedTrack();
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::replaceTrackFile (int index, const juce::File& f, bool keepSettings)
+{
+    auto old = getTrack (index);
+    if (old == nullptr) return;
+    auto t = makeTrack (f);
+    if (keepSettings)
+    {
+        for (int k = 0; k < RefTrack::kCues; ++k) t->cues[k].store (old->cues[k].load());
+        t->activeCue.store (old->activeCue.load());
+        t->cueSec.store (old->cueSec.load());
+        t->loopOn.store (old->loopOn.load());
+        t->loopStartSec.store (old->loopStartSec.load());
+        t->loopEndSec.store (old->loopEndSec.load());
+        t->matchGainDb.store (old->matchGainDb.load());
+        t->playMode.store (old->playMode.load());
+    }
+    {
+        std::lock_guard<std::mutex> lk (trackLock);
+        if (index < (int) tracks.size()) tracks[(size_t) index] = t;
+    }
+    old.reset();
+    startLoad (t);
+    if (index == getSelectedIndex()) syncParamsFromSelectedTrack();
+    sendChangeMessage();
+}
+
+void RefDeckProcessor::relinkTrack (int index, const juce::File& f) { replaceTrackFile (index, f, true); }
+
+int RefDeckProcessor::countMissing()
+{
+    int n = 0;
+    for (auto& t : getTracksSnapshot()) if (t->state.load() == RefTrack::Failed && ! t->file.existsAsFile()) ++n;
+    return n;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Host automation of the "selected track" parameters, triggers and presets (handled on the message thread)
+void RefDeckProcessor::parameterChanged (const juce::String& id, float)
+{
+    if (syncingParams) return;   // our own update of the mirrored parameters
+    if (id == ParamIDs::refSelect)             pendingTrackChange.store (true);
+    else if (id == ParamIDs::playMode)         pendingMode.store (true);
+    else if (id == ParamIDs::trackGain)        pendingGain.store (true);
+    else if (id == ParamIDs::cueSelect)        pendingCue.store (true);
+    else if (id == ParamIDs::matchSelectedTrig) pendingMatchSel.store (true);
+    else if (id == ParamIDs::matchAllTrig)     pendingMatchAll.store (true);
+    else if (id == ParamIDs::filterPreset)     pendingPreset.store (true);
+    triggerAsyncUpdate();
+}
+
+void RefDeckProcessor::syncParamsFromSelectedTrack()
+{
+    auto t = getTrack (getSelectedIndex());
+    if (t == nullptr) return;
+    const juce::ScopedValueSetter<bool> guard (syncingParams, true);
+    auto set = [this] (const char* id, float plain)
+    {
+        if (auto* p = apvts.getParameter (id))
+        {
+            const float v = p->convertTo0to1 (plain);
+            if (std::abs (p->getValue() - v) > 1.0e-5f) p->setValueNotifyingHost (v);
+        }
+    };
+    set (ParamIDs::playMode, (float) t->playMode.load());
+    set (ParamIDs::trackGain, t->matchGainDb.load());
+    set (ParamIDs::cueSelect, (float) (t->activeCue.load() + 1));
+}
+
+void RefDeckProcessor::handleAsyncUpdate()
+{
+    auto t = getTrack (getSelectedIndex());
+    if (pendingTrackChange.exchange (false)) syncParamsFromSelectedTrack();
+    if (pendingMode.exchange (false) && t != nullptr) t->playMode.store (juce::jlimit (0, 3, (int) pPlayMode->load()));
+    if (pendingGain.exchange (false) && t != nullptr) t->matchGainDb.store (apvts.getRawParameterValue (ParamIDs::trackGain)->load());
+    if (pendingCue.exchange (false) && t != nullptr)
+    {
+        if (t->selectCue ((int) apvts.getRawParameterValue (ParamIDs::cueSelect)->load() - 1)) requestSeek (t->cueSec.load());
+        else syncParamsFromSelectedTrack();
+    }
+    // momentary triggers: act on the rising edge
+    if (pendingMatchSel.exchange (false))
+    {
+        const float v = apvts.getRawParameterValue (ParamIDs::matchSelectedTrig)->load();
+        if (v > 0.5f && lastMatchSelParam <= 0.5f) applyMatch (false);
+        lastMatchSelParam = v;
+    }
+    if (pendingMatchAll.exchange (false))
+    {
+        const float v = apvts.getRawParameterValue (ParamIDs::matchAllTrig)->load();
+        if (v > 0.5f && lastMatchAllParam <= 0.5f) applyMatch (true);
+        lastMatchAllParam = v;
+    }
+    if (pendingPreset.exchange (false))
+    {
+        const int i = (int) apvts.getRawParameterValue (ParamIDs::filterPreset)->load();
+        auto setP = [this] (const char* id, float plain)
+        {
+            if (auto* p = apvts.getParameter (id)) p->setValueNotifyingHost (p->convertTo0to1 (plain));
+        };
+        if (i == 0) setP (ParamIDs::filterOn, 0.0f);
+        else if (i == 6) { setP (ParamIDs::filterType, 0.0f); setP (ParamIDs::filterWidth, 2.0f); setP (ParamIDs::filterOn, 1.0f); }
+        else
+        {
+            // named band edges as edited on the Playback page (factory values otherwise)
+            double lo[] = { 20, 60, 250, 800, 3000 }, hi[] = { 60, 250, 800, 3000, 20000 };
+            auto parts = juce::StringArray::fromTokens (uiState.getProperty ("namedBands").toString(), ",", "");
+            if (parts.size() == 5)
+                for (int k = 0; k < 5; ++k)
+                {
+                    const double l = parts[k].upToFirstOccurrenceOf ("-", false, false).getDoubleValue();
+                    const double h = parts[k].fromFirstOccurrenceOf ("-", false, false).getDoubleValue();
+                    if (l > 0 && h > l) { lo[k] = l; hi[k] = h; }
+                }
+            const double l = lo[i - 1], h = std::max (hi[i - 1], lo[i - 1] * 2.0);
+            setP (ParamIDs::filterType, 0.0f);
+            setP (ParamIDs::filterWidth, (float) juce::jlimit (1.0, 10.0, std::log2 (h / l)));
+            setP (ParamIDs::filterFreq, (float) juce::jlimit (20.0, 20000.0, std::sqrt (l * h)));
+            setP (ParamIDs::filterOn, 1.0f);
+        }
+    }
+}
+
+void RefDeckProcessor::timerCallback()
+{
+    stopTimer();
+    // a brand-new instance (no session recalled) can start with the default reference set
+    if (! stateWasSet && getNumTracks() == 0 && loadDefaultSetInNewInstances() && defaultSetFile().existsAsFile())
+        loadSet (defaultSetFile());
+}

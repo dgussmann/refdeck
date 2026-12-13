@@ -3,7 +3,7 @@
 namespace
 {
     const juce::Point<int> kSizes[] = { { 980, 620 }, { 1160, 720 }, { 1380, 850 }, { 1640, 1000 } };
-    const juce::Point<int> kCompactSize { 760, 92 };
+    const juce::Point<int> kCompactSize { 760, 128 };
     struct Target { float lufs; const char* label; };
     const Target kTargets[] = {
         { -8,  "-8 LUFS  (club / very loud master)" },
@@ -60,6 +60,9 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     playBtn.setClickingTogglesState (true);
     playBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.6f));
     playAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::manualPlay, playBtn);
+    rewindBtn.setTooltip ("Manual mode: back to the active cue");
+    rewindBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) proc.requestSeek (t->cueSec.load()); };
+    addChildComponent (rewindBtn);
     syncHereBtn.setTooltip ("Line the reference's cue point up with Ableton's current position");
     syncHereBtn.onClick = [this] { proc.setSyncStartHere(); };
 
@@ -247,6 +250,24 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     loopBtn.setTooltip ("Loop the region you drew with Shift-drag on the waveform");
     loopBtn.onClick = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) t->loopOn.store (loopBtn.getToggleState()); };
     cueBtns.onChange = [this] { waveform.repaint(); };
+    for (auto* f : { &compactFaderA, &compactFaderB })
+    {
+        f->setSliderStyle (juce::Slider::LinearBar);
+        f->setTextValueSuffix (" dB");
+        f->setDoubleClickReturnValue (true, 0.0);
+        f->setColour (juce::Slider::backgroundColourId, Theme::bg);
+        addChildComponent (f);
+    }
+    compactFaderA.setColour (juce::Slider::trackColourId, Theme::streamA.withAlpha (0.45f));
+    compactFaderB.setColour (juce::Slider::trackColourId, Theme::streamB.withAlpha (0.45f));
+    compactFaderA.setTooltip ("A level"); compactFaderB.setTooltip ("B level");
+    compactAttA = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::levelA, compactFaderA);
+    compactAttB = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::levelB, compactFaderB);
+    addChildComponent (compactCues);
+    addChildComponent (missingPanel);
+    missingPanel.onClose = [this] { trackList.refresh(); };
+    trackList.onLocateMissing = [this] { missingPanel.setBounds (getLocalBounds()); missingPanel.open(); };
+    trackList.onReplace = [this] (int row) { chooseReplacement (row); };
     waveform.onChange = [this] { if (auto t = proc.getTrack (proc.getSelectedIndex())) loopBtn.setToggleState (t->loopOn.load(), juce::dontSendNotification); };
 
     // ---- compact ----
@@ -257,6 +278,11 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     addChildComponent (compactReadout);
 
     loadUiState();
+    // window size and compact view are host parameters too (automation); the saved UI state wins on open
+    setParamPlain (proc.apvts, ParamIDs::uiSize, (float) uiSize);
+    setParamPlain (proc.apvts, ParamIDs::compactMode, compact ? 1.0f : 0.0f);
+    lastSizeParam = uiSize; lastCompactParam = compact ? 1 : 0;
+    shownMissingGen = proc.missingGeneration.load() - 1;   // offer to relink anything missing right away
     proc.addChangeListener (this);
     trackList.refresh();
     updateModeControls();
@@ -302,10 +328,15 @@ void RefDeckEditor::paintOverChildren (juce::Graphics& g)
 
 void RefDeckEditor::resized()
 {
+    missingPanel.setBounds (getLocalBounds());
     auto r = getLocalBounds();
     if (compact)
     {
         r = r.reduced (8);
+        auto row3 = r.removeFromBottom (r.getHeight() / 3).reduced (0, 2);
+        compactCues.setBounds (row3.removeFromLeft (150)); row3.removeFromLeft (10);
+        compactFaderA.setBounds (row3.removeFromLeft (row3.getWidth() / 2 - 4)); row3.removeFromLeft (8);
+        compactFaderB.setBounds (row3);
         auto row = r.removeFromTop (r.getHeight() / 2).reduced (0, 2);
         aBtn.setBounds (row.removeFromLeft (56)); row.removeFromLeft (4);
         bBtn.setBounds (row.removeFromLeft (56)); row.removeFromLeft (8);
@@ -338,6 +369,7 @@ void RefDeckEditor::resized()
         modeBox.setBounds (t.removeFromLeft (88)); t.removeFromLeft (4);
         playBtn.setBounds (t.removeFromLeft (60));
         syncHereBtn.setBounds (playBtn.getBounds().withWidth (80));
+        if (rewindBtn.isVisible()) { t.removeFromLeft (4); rewindBtn.setBounds (t.removeFromLeft (64)); }
         t.removeFromLeft (playBtn.isVisible() ? 0 : 20);
         t.removeFromLeft (10);
         compactBtn.setBounds (t.removeFromRight (76)); t.removeFromRight (4);
@@ -429,7 +461,37 @@ void RefDeckEditor::timerCallback()
     matchOnBtn.setButtonText (proc.isMatchAll() ? "Match all: ON" : "Match all: OFF");
     if (std::abs (shownTarget - proc.targetLufs.load()) > 0.01f) updateMatchModeLabels();
 
+    // host automation of the page, window size, compact view and filter zoom lock
+    {
+        const int pg = (int) proc.apvts.getRawParameterValue (ParamIDs::pageSelect)->load();
+        if (pg != lastPageParam && pg >= 0 && pg < (int) std::size (kPageOrder)) { lastPageParam = pg; if (kPageOrder[pg] != page) { setPage (kPageOrder[pg]); saveUiState(); } }
+        const int cp = proc.apvts.getRawParameterValue (ParamIDs::compactMode)->load() > 0.5f ? 1 : 0;
+        if (cp != lastCompactParam) { lastCompactParam = cp; if ((cp == 1) != compact) setCompact (cp == 1); }
+        const int sz = (int) proc.apvts.getRawParameterValue (ParamIDs::uiSize)->load();
+        if (sz != lastSizeParam) { lastSizeParam = sz; if (! compact && sz != uiSize) setUiSize (sz); }
+        const bool link = proc.apvts.getRawParameterValue (ParamIDs::zoomLink)->load() > 0.5f;
+        if (link != analyserView.zoomLink) { analyserView.zoomLink = link; setPage (page); }
+    }
+    // references that can't be found: offer the relink dialog once per session / set load
+    if (proc.missingGeneration.load() != shownMissingGen)
+    {
+        bool anyLoading = false;
+        for (auto& t : proc.getTracksSnapshot()) anyLoading = anyLoading || t->state.load() == RefTrack::Loading;
+        if (! anyLoading)
+        {
+            shownMissingGen = proc.missingGeneration.load();
+            if (proc.countMissing() > 0) { missingPanel.setBounds (getLocalBounds()); missingPanel.open(); }
+        }
+    }
+    proc.syncParamsFromSelectedTrack();   // keep "Track gain" / "Select cue" / mode in step with edits made here
+    if (! compact) compactCues.repaint(); else compactCues.repaint();
+
     const int n = proc.getNumTracks(), sel = proc.getSelectedIndex();
+    if (sel != lastSelected && lastSelected >= -1 && proc.resetAnalysisOnTrackChange.load())
+    {
+        analyserView.resetHistory(); analyser.resetHistory(); analyser.resetSpectrum();
+        proc.meterBF.requestReset();
+    }
     if (n != lastNumTracks || sel != lastSelected)
     {
         lastNumTracks = n; lastSelected = sel;
@@ -476,9 +538,15 @@ void RefDeckEditor::changeListenerCallback (juce::ChangeBroadcaster*)
     lastNumTracks = -1; // rebuild compact list on next tick
 }
 
-void RefDeckEditor::filesDropped (const juce::StringArray& files, int, int)
+void RefDeckEditor::filesDropped (const juce::StringArray& files, int x, int y)
 {
     dragHover = false;
+    // a single file dropped onto an existing reference: offer to replace it
+    if (files.size() == 1 && ! compact && trackList.getBounds().contains (x, y) && juce::File (files[0]).existsAsFile())
+    {
+        const int row = trackList.rowAtEditorPoint (trackList.getLocalPoint (this, juce::Point<int> (x, y)));
+        if (row >= 0) { askReplace (row, juce::File (files[0])); repaint(); return; }
+    }
     juce::Array<juce::File> list;
     for (auto& f : files) list.add (juce::File (f));
     const bool wasEmpty = proc.getNumTracks() == 0;
@@ -509,6 +577,7 @@ void RefDeckEditor::updateModeControls()
 {
     const int m = modeBox.getSelectedItemIndex();
     playBtn.setVisible (! compact && m == (int) PlayMode::Manual);
+    rewindBtn.setVisible (! compact && m == (int) PlayMode::Manual);
     syncHereBtn.setVisible (! compact && m == (int) PlayMode::Sync);
     resized();
 }
@@ -516,6 +585,8 @@ void RefDeckEditor::updateModeControls()
 void RefDeckEditor::setPage (Page p)
 {
     page = p;
+    for (int i = 0; i < (int) std::size (kPageOrder); ++i)
+        if (kPageOrder[i] == p && i != lastPageParam) { lastPageParam = i; setParamPlain (proc.apvts, ParamIDs::pageSelect, (float) i); }
     analyserView.page = p;
     for (int i = 0; i < pageBtns.size(); ++i) pageBtns[i]->setToggleState (kPageOrder[i] == p, juce::dontSendNotification);
     const bool pb = p == Page::Playback;
@@ -588,7 +659,10 @@ void RefDeckEditor::showSettingsMenu()
     juce::PopupMenu targets;
     for (int i = 0; i < (int) std::size (kTargets); ++i)
         targets.addItem (100 + i, kTargets[i].label, true, std::abs (proc.targetLufs.load() - kTargets[i].lufs) < 0.01f);
-    m.addSubMenu ("Target loudness (" + juce::String (juce::roundToInt (proc.targetLufs.load())) + " LUFS)", targets);
+    targets.addSeparator();
+    targets.addItem (150, "Custom target...");
+    m.addSubMenu ("Target loudness (" + juce::String (proc.targetLufs.load(), 1).replace (".0", "") + " LUFS)", targets);
+    m.addItem (5, "Reset analysis when switching reference", true, proc.resetAnalysisOnTrackChange.load());
     m.addSeparator();
     m.addSectionHeader ("Sync mode");
     m.addItem (2, "Set sync start to Ableton's current position (" + Theme::formatTime (proc.getHostTimeSec()) + ")");
@@ -609,6 +683,8 @@ void RefDeckEditor::showSettingsMenu()
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&settingsBtn), [this] (int r)
     {
         if (r == 1) proc.revertToAOnClose.store (! proc.revertToAOnClose.load());
+        if (r == 5) proc.resetAnalysisOnTrackChange.store (! proc.resetAnalysisOnTrackChange.load());
+        if (r == 150) customTarget();
         if (r == 2) proc.setSyncStartHere();
         if (r == 3) proc.syncStartSec.store (0.0);
         if (r >= 100 && r < 100 + (int) std::size (kTargets))
@@ -628,6 +704,8 @@ void RefDeckEditor::showSettingsMenu()
 void RefDeckEditor::setUiSize (int i)
 {
     uiSize = juce::jlimit (0, 3, i);
+    setParamPlain (proc.apvts, ParamIDs::uiSize, (float) uiSize);
+    lastSizeParam = uiSize;
     setSize (kSizes[uiSize].x, kSizes[uiSize].y);
     saveUiState();
 }
@@ -642,6 +720,8 @@ void RefDeckEditor::setCompact (bool c)
     for (auto* b : pageBtns) b->setVisible (! c);
     compactTrackBox.setVisible (c);
     compactReadout.setVisible (c);
+    for (auto* comp : std::initializer_list<juce::Component*> { &compactCues, &compactFaderA, &compactFaderB }) comp->setVisible (c);
+    if (! loadingUi) { setParamPlain (proc.apvts, ParamIDs::compactMode, c ? 1.0f : 0.0f); lastCompactParam = c ? 1 : 0; }
     setPage (page);
     updateModeControls();
     if (c) setSize (kCompactSize.x, kCompactSize.y);
@@ -715,7 +795,7 @@ void RefDeckEditor::loadUiState()
         const auto lines = u.getProperty ("lines", "PA").toString();
         analyserView.showPeak = lines.containsChar ('P'); analyserView.showHold = lines.containsChar ('H'); analyserView.showAvg = lines.containsChar ('A');
     }
-    analyserView.zoomLink = (bool) u.getProperty ("zoomLink", false);
+    analyserView.zoomLink = proc.apvts.getRawParameterValue (ParamIDs::zoomLink)->load() > 0.5f;
     freezeBtn.setToggleState (u.getProperty ("freeze", false), juce::dontSendNotification);
     latchBtn.setToggleState (u.getProperty ("latch", false), juce::dontSendNotification);
     dynViewBox.setSelectedItemIndex (u.getProperty ("dynView", 0), juce::sendNotificationSync);
@@ -790,8 +870,8 @@ void RefDeckEditor::showZoomMenu()
     }
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&zoomBtn), [this] (int r)
     {
-        if (r == 1) analyserView.zoomLink = ! analyserView.zoomLink;
-        if (r == 2) { zoomLoBox.setSelectedItemIndex (0); zoomHiBox.setSelectedItemIndex (0); analyserView.zoomLink = false; }
+        if (r == 1) { analyserView.zoomLink = ! analyserView.zoomLink; setParamPlain (proc.apvts, ParamIDs::zoomLink, analyserView.zoomLink ? 1.0f : 0.0f); }
+        if (r == 2) { zoomLoBox.setSelectedItemIndex (0); zoomHiBox.setSelectedItemIndex (0); analyserView.zoomLink = false; setParamPlain (proc.apvts, ParamIDs::zoomLink, 0.0f); }
         if (r >= 100 && r < 200) zoomLoBox.setSelectedItemIndex (r - 100);
         if (r >= 200 && r < 300) zoomHiBox.setSelectedItemIndex (r - 200);
         if (r >= 300 && r < 400) topBox.setSelectedItemIndex (r - 300);
@@ -835,5 +915,56 @@ void RefDeckEditor::editMultiBandEdges()
         }
         if (r == 2) analyser.setMultiBandEdges ({ 60, 250, 500, 2000, 6000 });
         saveUiState();
+    }), true);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+void RefDeckEditor::chooseReplacement (int row)
+{
+    auto t = proc.getTrack (row);
+    if (t == nullptr) return;
+    auto chooser = std::make_shared<juce::FileChooser> ((t->file.existsAsFile() ? "Replace " : "Locate ") + t->file.getFileName(),
+                                                        t->file.getParentDirectory(), proc.getFormats().getWildcardForAllFormats());
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this, row, chooser] (const juce::FileChooser& fc)
+    {
+        auto f = fc.getResult();
+        if (! f.existsAsFile()) return;
+        auto t2 = proc.getTrack (row);
+        if (t2 != nullptr && ! t2->file.existsAsFile()) { proc.relinkTrack (row, f); return; }   // relinking keeps everything
+        askReplace (row, f);
+    });
+}
+
+void RefDeckEditor::askReplace (int row, const juce::File& f)
+{
+    auto t = proc.getTrack (row);
+    if (t == nullptr) return;
+    auto* w = new juce::AlertWindow ("Replace reference",
+                                     "Replace \"" + t->name + "\" with \"" + f.getFileNameWithoutExtension() + "\"?\n\n"
+                                     "Keep its cues, loop, gain and playback mode (useful for a new version of the same song)?",
+                                     juce::MessageBoxIconType::QuestionIcon, this);
+    w->addButton ("Keep settings", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Reset settings", 2);
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([this, row, f] (int r)
+    {
+        if (r == 1 || r == 2) { proc.replaceTrackFile (row, f, r == 1); trackList.refresh(); }
+    }), true);
+}
+
+void RefDeckEditor::customTarget()
+{
+    auto* w = new juce::AlertWindow ("Custom loudness target", "Target in LUFS (-30 to 0), used by Match to target and the target lines:",
+                                     juce::MessageBoxIconType::NoIcon, this);
+    w->addTextEditor ("lufs", juce::String (proc.targetLufs.load(), 1));
+    w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    w->enterModalState (true, juce::ModalCallbackFunction::create ([this, w] (int r)
+    {
+        if (r != 1) return;
+        const auto txt = w->getTextEditorContents ("lufs").trim();
+        if (txt.isEmpty()) return;
+        proc.targetLufs.store (juce::jlimit (-30.0f, 0.0f, txt.getFloatValue()));
+        updateMatchModeLabels();
     }), true);
 }

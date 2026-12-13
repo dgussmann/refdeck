@@ -8,6 +8,7 @@
 #include "UI/WaveformView.h"
 #include "UI/Panels.h"
 #include "UI/PlaybackView.h"
+#include "UI/MissingFiles.h"
 
 class RefDeckEditor : public juce::AudioProcessorEditor,
                       public juce::FileDragAndDropTarget,
@@ -51,7 +52,7 @@ private:
     // top bar
     juce::TextButton aBtn { "A" }, bBtn { "B" };
     juce::ComboBox modeBox;
-    juce::TextButton playBtn { "Play" }, syncHereBtn { "Sync here" }, prevBtn { "<" }, nextBtn { ">" };
+    juce::TextButton playBtn { "Play" }, syncHereBtn { "Sync here" }, prevBtn { "<" }, nextBtn { ">" }, rewindBtn { "Rewind" };
     juce::ComboBox matchModeBox;
     juce::TextButton matchBtn { "Match loudness" }, clearMatchBtn { "Clear" }, resetMetersBtn { "Reset meters" };
     juce::TextButton matchOnBtn { "Match all: ON" };
@@ -92,6 +93,16 @@ private:
     PlaybackView playbackView { proc };
     juce::TextButton loopBtn { "Loop" };
     CueButtons cueBtns { proc };
+    // compact view extras
+    CueButtons compactCues { proc };
+    juce::Slider compactFaderA, compactFaderB;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> compactAttA, compactAttB;
+    MissingFilesPanel missingPanel { proc };
+    int shownMissingGen = 0;
+    int lastPageParam = -1, lastSizeParam = -1, lastCompactParam = -1;
+    void askReplace (int row, const juce::File& f);
+    void chooseReplacement (int row);
+    void customTarget();
 
     Page page = Page::Spectrum;
     int pageStyle[7] = { 0, 2, 1, 4, 0, 0, 0 };   // graph style per page (indexed by Page)

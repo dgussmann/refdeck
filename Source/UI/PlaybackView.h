@@ -82,6 +82,11 @@ public:
         swapBtn.setColour (juce::TextButton::buttonOnColourId, Theme::cue.withAlpha (0.55f));
         swapBtn.onClick = [this] { setParamPlain (proc.apvts, ParamIDs::swapLR, proc.apvts.getRawParameterValue (ParamIDs::swapLR)->load() > 0.5f ? 0.0f : 1.0f); };
         addAndMakeVisible (swapBtn);
+        sipBtn.setClickingTogglesState (true);
+        sipBtn.setColour (juce::TextButton::buttonOnColourId, Theme::cue.withAlpha (0.55f));
+        sipBtn.setTooltip ("Solo in place: L and R play from their own speaker only, instead of both");
+        sipAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::soloInPlace, sipBtn);
+        addAndMakeVisible (sipBtn);
 
         matchOnBtn.setClickingTogglesState (true);
         matchOnBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.55f));
@@ -288,7 +293,9 @@ public:
         monitorBtns[3]->setBounds (m2.removeFromLeft (w3).reduced (2, 0));
         monitorBtns[4]->setBounds (m2.removeFromLeft (w3).reduced (2, 0));
         swapBtn.setBounds (m2.reduced (2, 0));
-        left.removeFromTop (8);
+        left.removeFromTop (4);
+        sipBtn.setBounds (left.removeFromTop (22).reduced (2, 0));
+        left.removeFromTop (6);
         matchOnBtn.setBounds (left.removeFromTop (26).reduced (2, 0));
         left.removeFromTop (8);
         meterArea = left;
@@ -534,7 +541,8 @@ private:
                 const float v = vals[i] > -99 ? vals[i] + gain : -100.0f;
                 auto bar = area.removeFromLeft (w).reduced (3, 0).toFloat();
                 g.setColour (Theme::bg); g.fillRoundedRectangle (bar, 3);
-                auto yFor = [&bar] (float x) { return juce::jmap (juce::jlimit (-48.0f, 0.0f, x), -48.0f, 0.0f, bar.getBottom(), bar.getY()); };
+                const float lo = proc.apvts.getRawParameterValue (ParamIDs::meterZoom)->load() > 0.5f ? -18.0f : -48.0f;
+                auto yFor = [&bar, lo] (float x) { return juce::jmap (juce::jlimit (lo, 0.0f, x), lo, 0.0f, bar.getBottom(), bar.getY()); };
                 if (v > -99)
                 {
                     const float yT = yFor (tgt);
@@ -564,6 +572,8 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchOnAtt;
     juce::TextButton setBtn { "Set" }, resetBtn { "Reset" }, spotBtn { "Spot" };
     juce::OwnedArray<juce::Label> offsetFields;
+    juce::TextButton sipBtn { "L / R in place" };
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> sipAtt;
     CueButtons cueBtns { proc };
     juce::Slider gainSlider;
     juce::Rectangle<int> gainLabel, cuesLabel;

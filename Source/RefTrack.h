@@ -54,6 +54,7 @@ struct RefTrack
     std::atomic<double> loopStartSec { 0.0 }, loopEndSec { 0.0 };
     std::atomic<bool> loopOn { false };
     std::atomic<float> matchGainDb { 0.0f };   // the track's gain: set by Match, or by hand (+-24 dB)
+    std::atomic<int> playMode { 0 };            // this track's playback mode (PlayMode)
 
     // Analysis results (offline, whole file)
     std::atomic<float> lufs { -100.0f }, truePeak { -100.0f }, range { -1.0f };

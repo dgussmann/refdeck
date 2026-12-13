@@ -194,6 +194,12 @@ int main()
         check (std::abs (o.first - 0.9f) < 1e-6 && std::abs (o.second - 0.9f) < 1e-6, "monitor R: right in both speakers", o.first);
         o = run (MonitorMode::Stereo, true, 0.3f, 0.9f);
         check (std::abs (o.first - 0.9f) < 1e-6 && std::abs (o.second - 0.3f) < 1e-6, "monitor Swap: L and R exchanged", o.first);
+        {
+            MonitorMatrix sip; sip.prepare (48000);
+            std::vector<float> L (2048, 0.3f), R (2048, 0.9f);
+            sip.process (L.data(), R.data(), 2048, MonitorMode::Left, false, true);
+            check (std::abs (L.back() - 0.3f) < 1e-6 && std::abs (R.back()) < 1e-6, "solo in place: L only from the left speaker", R.back());
+        }
         MonitorMatrix mm; mm.prepare (48000);
         std::vector<float> L (100, 1.0f), R (100, 0.0f);
         mm.process (L.data(), R.data(), 100, MonitorMode::Right, false);

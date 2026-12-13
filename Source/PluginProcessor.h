@@ -24,6 +24,25 @@ namespace ParamIDs
     inline constexpr const char* monitorMode= "monitorMode";
     inline constexpr const char* swapLR     = "swapLR";
     inline constexpr const char* matchAll   = "matchAll";
+    // automation / MIDI-map extras
+    inline constexpr const char* matchSelectedTrig = "matchSelected";
+    inline constexpr const char* matchAllTrig      = "matchAllNow";
+    inline constexpr const char* cueSelect   = "cueSelect";
+    inline constexpr const char* trackGain   = "trackGain";
+    inline constexpr const char* pageSelect  = "pageSelect";
+    inline constexpr const char* meterZoom   = "meterZoom";
+    inline constexpr const char* compactMode = "compactMode";
+    inline constexpr const char* uiSize      = "uiSize";
+    inline constexpr const char* soloInPlace = "soloInPlace";
+    inline constexpr const char* filterPreset= "filterPreset";
+    inline constexpr const char* zoomLink    = "filterZoomLock";
+}
+
+// Pages in the order of the Select page parameter
+inline const juce::StringArray& pageParamNames()
+{
+    static const juce::StringArray n { "Playback", "Spectrum", "Stereo", "Stereo Image", "Correlation", "Dynamics", "Loudness" };
+    return n;
 }
 
 enum class PlayMode { Sync = 0, Latch, Cue, Manual };
@@ -56,7 +75,10 @@ private:
 };
 
 class RefDeckProcessor : public juce::AudioProcessor,
-                         public juce::ChangeBroadcaster
+                         public juce::ChangeBroadcaster,
+                         private juce::AudioProcessorValueTreeState::Listener,
+                         private juce::AsyncUpdater,
+                         private juce::Timer
 {
 public:
     RefDeckProcessor();
@@ -114,6 +136,36 @@ public:
 
     // ---- loudness matching ----
     bool applyMatch();                      // uses matchMode/targetLufs; false if there was nothing to match against
+    bool applyMatch (bool all);             // same, with the scope given (Match selected / Match all)
+
+    // ---- per-track settings ----
+    void syncParamsFromSelectedTrack();     // mirror the selected track's mode, gain and cue into their parameters
+    void setTrackPlayMode (int index, PlayMode m);
+    void applyPlayModeToAll();
+    void clearTrackSettings (int index);
+    void replaceTrackFile (int index, const juce::File& f, bool keepSettings);
+    void relinkTrack (int index, const juce::File& f);
+    int countMissing();
+    std::atomic<int> missingGeneration { 0 };   // bumps when a session or set brings tracks that may be missing
+
+    // ---- reference sets (presets of tracks) ----
+    juce::ValueTree tracksToTree (const juce::File& relativeTo = {});
+    void loadTracksFromTree (const juce::ValueTree& tracksTree, const juce::File& relativeTo = {});
+    bool saveSet (const juce::File& f);
+    bool loadSet (const juce::File& f);
+    static juce::File setsFolder();
+    static juce::File defaultSetFile() { return setsFolder().getChildFile ("Default.refdeckset"); }
+    static juce::File appSettingsFile();
+    static bool loadDefaultSetInNewInstances();
+    static void setLoadDefaultSetInNewInstances (bool b);
+    juce::String currentSetName;            // message thread
+    juce::File currentSetFile;
+    void archiveSet (const juce::File& destFolder, std::function<void (juce::String)> onDone);
+    std::atomic<bool> archiving { false };
+    juce::String archiveStatus;             // message thread
+
+    std::atomic<bool> resetAnalysisOnTrackChange { false };
+    std::atomic<float> outRmsL { 0.0f }, outRmsR { 0.0f };   // last block's RMS (linear)
     void clearMatch();
     float getMatchGainA() const { return matchGainA.load(); }
     float getStoredMatchGainA() const { return matchGainA.load(); }
@@ -142,6 +194,14 @@ public:
 
 
 private:
+    void parameterChanged (const juce::String& id, float value) override;
+    void handleAsyncUpdate() override;
+    void timerCallback() override;
+    std::atomic<bool> pendingMatchSel { false }, pendingMatchAll { false }, pendingCue { false }, pendingGain { false },
+                      pendingTrackChange { false }, pendingMode { false }, pendingPreset { false };
+    bool syncingParams = false, stateWasSet = false;
+    float lastMatchSelParam = 0.0f, lastMatchAllParam = 0.0f;
+    std::unique_ptr<juce::Thread> archiveThread;
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     RefTrackPtr makeTrack (const juce::File& f);
     void startLoad (RefTrackPtr t);
@@ -182,6 +242,7 @@ private:
     std::atomic<float>* pFilterWidth = nullptr; std::atomic<float>* pFilterSlope = nullptr;
     std::atomic<float>* pFilterType = nullptr;  std::atomic<float>* pMonitorMode = nullptr;
     std::atomic<float>* pSwapLR = nullptr;     std::atomic<float>* pMatchAll = nullptr;
+    std::atomic<float>* pSoloInPlace = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RefDeckProcessor)
 };

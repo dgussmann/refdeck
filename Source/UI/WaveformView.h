@@ -92,7 +92,32 @@ public:
         }
         const double len = t->lengthSec.load();
         clampView (len);
-        const auto inner = r.reduced (2, 4);
+        auto inner = r.reduced (2, 4);
+        // zoomed in: a whole-song overview strip on top; the bright box is the part shown below
+        if (viewLen < len - 0.01)
+        {
+            auto ov = inner.removeFromTop (12.0f);
+            inner.removeFromTop (3.0f);
+            overviewArea = ov;
+            const int n = (int) t->thumbMin.size();
+            g.setColour (Theme::streamB.withAlpha (0.35f));
+            for (int px = 0; px < (int) ov.getWidth(); ++px)
+            {
+                const int i0 = juce::jlimit (0, n - 1, (int) ((double) px / ov.getWidth() * n));
+                const int i1 = juce::jlimit (i0 + 1, n, (int) ((double) (px + 1) / ov.getWidth() * n));
+                float hi = 0;
+                for (int i = i0; i < i1; ++i) hi = std::max (hi, std::max (t->thumbMax[(size_t) i], -t->thumbMin[(size_t) i]));
+                g.drawVerticalLine ((int) (ov.getX() + px), ov.getCentreY() - hi * ov.getHeight() * 0.5f, ov.getCentreY() + hi * ov.getHeight() * 0.5f);
+            }
+            auto vis = juce::Rectangle<float> (ov.getX() + (float) (viewStart / len) * ov.getWidth(), ov.getY(),
+                                               std::max (4.0f, (float) (viewLen / len) * ov.getWidth()), ov.getHeight());
+            g.setColour (Theme::text.withAlpha (0.18f)); g.fillRect (vis);
+            g.setColour (Theme::text.withAlpha (0.6f)); g.drawRect (vis, 1.0f);
+            const double rate0 = proc.getSampleRateSafe() > 0 ? proc.getSampleRateSafe() : 48000.0;
+            g.setColour (juce::Colours::white.withAlpha (0.8f));
+            g.drawVerticalLine ((int) (ov.getX() + (float) ((double) t->playPos.load() / rate0 / len) * ov.getWidth()), ov.getY(), ov.getBottom());
+        }
+        else overviewArea = {};
 
         // loop region
         if (t->loopOn.load() || shiftDragging)
@@ -178,6 +203,7 @@ public:
     {
         auto t = proc.getTrack (proc.getSelectedIndex());
         if (t == nullptr || t->state.load() != RefTrack::Ready) return;
+        if (! overviewArea.isEmpty() && overviewArea.expanded (0, 2).contains (e.position)) { draggingOverview = true; panOverview (e.position.x, *t); return; }
         const double tm = timeForX (e.position.x);
         const int near = cueNear (*t, e.position.x);
         if (e.mods.isPopupMenu())
@@ -196,6 +222,7 @@ public:
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (draggingOverview) { if (auto t = proc.getTrack (proc.getSelectedIndex())) panOverview (e.position.x, *t); return; }
         if (draggingCue >= 0 && e.getDistanceFromDragStart() > 2)
         {
             if (auto t = proc.getTrack (proc.getSelectedIndex())) { t->setCue (draggingCue, timeForX (e.position.x)); repaint(); }
@@ -212,6 +239,7 @@ public:
 
     void mouseUp (const juce::MouseEvent& e) override
     {
+        if (draggingOverview) { draggingOverview = false; return; }
         if (draggingCue >= 0)
         {
             if (e.getDistanceFromDragStart() > 2)
@@ -283,6 +311,16 @@ private:
     RefDeckProcessor& proc;
     int draggingCue = -1;
     double viewStart = 0, viewLen = 1e9;
-    bool shiftDragging = false;
+    bool shiftDragging = false, draggingOverview = false;
+    juce::Rectangle<float> overviewArea;
+
+    void panOverview (float x, const RefTrack& t)
+    {
+        const double len = t.lengthSec.load();
+        const double centre = (double) ((x - overviewArea.getX()) / overviewArea.getWidth()) * len;
+        viewStart = centre - viewLen * 0.5;
+        clampView (len);
+        repaint();
+    }
     double dragAnchor = 0;
 };

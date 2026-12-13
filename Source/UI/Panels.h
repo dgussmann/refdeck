@@ -5,7 +5,7 @@
 
 // ---------------------------------------------------------------------------------------------------------------
 // Right-hand meters: A and B loudness bars (short-term LUFS, post-match), output peak, and the A/B level faders.
-class MeterPanel : public juce::Component
+class MeterPanel : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     explicit MeterPanel (RefDeckProcessor& p) : proc (p)
@@ -21,6 +21,8 @@ public:
         faderB.setColour (juce::Slider::thumbColourId, Theme::streamB);
         attA = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::levelA, faderA);
         attB = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, ParamIDs::levelB, faderB);
+        setTooltip ("Double-click the meters to zoom the scale (-48 / -18 dB). OUT: light bar = peak, solid = RMS; "
+                    "the numbers under it hold the highest peak (Pk) and RMS (Rm) of the louder channel: click them to reset");
 
         monitorBox.addItemList ({ "Stereo", "Mono", "Left", "Right", "Sides" }, 1);
         monitorBox.setTooltip ("Monitor: Mono checks mono compatibility, Sides plays only the stereo (L-R) part. Applies to A and B");
@@ -36,8 +38,14 @@ public:
     void tick()
     {
         const float decay = 0.86f;
-        peakL = std::max (proc.outPeakL.exchange (0.0f), peakL * decay);
-        peakR = std::max (proc.outPeakR.exchange (0.0f), peakR * decay);
+        const float pl = proc.outPeakL.exchange (0.0f), pr = proc.outPeakR.exchange (0.0f);
+        peakL = std::max (pl, peakL * decay);
+        peakR = std::max (pr, peakR * decay);
+        holdPkL = std::max (holdPkL, pl); holdPkR = std::max (holdPkR, pr);
+        const float a = 0.105f;   // ~300 ms RMS ballistics at 30 Hz
+        rmsL += (proc.outRmsL.load() - rmsL) * a;
+        rmsR += (proc.outRmsR.load() - rmsR) * a;
+        holdRmsL = std::max (holdRmsL, rmsL); holdRmsR = std::max (holdRmsR, rmsR);
         // a non-stereo monitor mode is easy to forget: highlight it
         const bool special = monitorBox.getSelectedItemIndex() > 0 || swapBtn.getToggleState();
         monitorBox.setColour (juce::ComboBox::backgroundColourId, special ? Theme::cue.withAlpha (0.45f) : Theme::panelHi);
@@ -90,7 +98,8 @@ private:
         auto readout = r.removeFromBottom (44);
         auto bar = r.toFloat();
         g.setColour (Theme::bg); g.fillRoundedRectangle (bar, 3);
-        auto yFor = [&bar] (float v) { return juce::jmap (juce::jlimit (-48.0f, 0.0f, v), -48.0f, 0.0f, bar.getBottom(), bar.getY()); };
+        const float lo = zoomed() ? -18.0f : -48.0f;
+        auto yFor = [&bar, lo] (float v) { return juce::jmap (juce::jlimit (lo, 0.0f, v), lo, 0.0f, bar.getBottom(), bar.getY()); };
         const float st = m.shortTerm.load(), mo = m.momentary.load();
         const float tgtLevel = proc.targetLufs.load();
         if (live && st > -99)
@@ -123,23 +132,55 @@ private:
         g.setColour (Theme::textDim); g.setFont (Theme::font (12.0f, true));
         g.drawText ("OUT", r.removeFromTop (16), juce::Justification::centred);
         auto readout = r.removeFromBottom (44);
+        outReadout = readout;
         auto bar = r.toFloat();
         g.setColour (Theme::bg); g.fillRoundedRectangle (bar, 3);
         auto half = bar.reduced (2, 1);
         auto lBar = half.removeFromLeft (half.getWidth() / 2 - 1); half.removeFromLeft (2);
-        for (auto [rect, pk] : { std::pair<juce::Rectangle<float>, float> { lBar, peakL }, { half, peakR } })
+        const float lo = zoomed() ? -18.0f : -48.0f;
+        auto yOf = [lo] (float db, juce::Rectangle<float> rect) { return juce::jmap (juce::jlimit (lo, 3.0f, db), lo, 3.0f, rect.getBottom(), rect.getY()); };
+        const std::pair<float, float> lr[] = { { peakL, rmsL }, { peakR, rmsR } };
+        for (int ch = 0; ch < 2; ++ch)
         {
-            const float db = refdeck::gainToDb (pk);
-            const float y = juce::jmap (juce::jlimit (-48.0f, 3.0f, db), -48.0f, 3.0f, rect.getBottom(), rect.getY());
-            g.setColour (db > -0.1f ? Theme::warn : Theme::text.withAlpha (0.75f));
-            g.fillRect (rect.withTop (y));
+            auto rect = ch == 0 ? lBar : half;
+            const float pdb = refdeck::gainToDb (lr[ch].first), rdb = refdeck::gainToDb (lr[ch].second);
+            g.setColour (Theme::text.withAlpha (0.35f));                    // peak: light
+            g.fillRect (rect.withTop (yOf (pdb, rect)));
+            g.setColour (Theme::text.withAlpha (0.8f));                     // RMS: solid
+            g.fillRect (rect.withTop (yOf (rdb, rect)));
+            g.setColour (pdb > -0.1f ? Theme::warn : Theme::text);
+            g.fillRect (rect.getX(), yOf (pdb, rect) - 1.0f, rect.getWidth(), 2.0f);
         }
-        g.setColour (Theme::text); g.setFont (Theme::font (11.0f));
-        g.drawText (Theme::formatDb (refdeck::gainToDb (std::max (peakL, peakR))), readout.removeFromTop (14), juce::Justification::centred);
+        // held maximums since the last click (click here to reset)
+        g.setFont (Theme::font (10.5f));
+        auto line = [&] (const juce::String& label, float l, float rr, bool warn)
+        {
+            auto row = readout.removeFromTop (14);
+            g.setColour (Theme::textDim); g.drawText (label, row.removeFromLeft (16), juce::Justification::centredLeft);
+            g.setColour (warn ? Theme::warn : Theme::text);
+            g.drawText (Theme::formatDb (refdeck::gainToDb (std::max (l, rr))), row, juce::Justification::centredRight);   // louder channel
+        };
+        line ("Pk", holdPkL, holdPkR, std::max (holdPkL, holdPkR) > 0.99f);
+        line ("Rm", holdRmsL, holdRmsR, false);
         g.setColour (Theme::textDim);
-        g.drawText ("dBFS", readout.removeFromTop (14), juce::Justification::centred);
+        g.drawText (zoomed() ? "dBFS  -18" : "dBFS", readout.removeFromTop (14), juce::Justification::centred);
     }
 
+    bool zoomed() const { return proc.apvts.getRawParameterValue (ParamIDs::meterZoom)->load() > 0.5f; }
+
+public:
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (outReadout.contains (e.getPosition())) { holdPkL = holdPkR = holdRmsL = holdRmsR = 0.0f; repaint(); }
+    }
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        if (meterArea.contains (e.getPosition()) && ! outReadout.contains (e.getPosition()))
+            setParamPlain (proc.apvts, ParamIDs::meterZoom, zoomed() ? 0.0f : 1.0f);   // -48 dB <-> -18 dB scale
+    }
+private:
+    juce::Rectangle<int> outReadout;
+    float rmsL = 0, rmsR = 0, holdPkL = 0, holdPkR = 0, holdRmsL = 0, holdRmsR = 0;
     RefDeckProcessor& proc;
     juce::Slider faderA, faderB;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attA, attB;

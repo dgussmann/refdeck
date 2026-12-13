@@ -12,7 +12,8 @@ enum class MonitorMode { Stereo = 0, Mono, Left, Right, Sides };
 
 struct Matrix2 { float ll = 1, lr = 0, rl = 0, rr = 1; }; // outL = ll*L + lr*R, outR = rl*L + rr*R
 
-inline Matrix2 monitorMatrix (MonitorMode m, bool swap)
+// soloInPlace: Left / Right play from their own speaker only (instead of both)
+inline Matrix2 monitorMatrix (MonitorMode m, bool swap, bool soloInPlace = false)
 {
     Matrix2 x;
     switch (m)
@@ -24,6 +25,8 @@ inline Matrix2 monitorMatrix (MonitorMode m, bool swap)
         case MonitorMode::Sides:  x = { 0.5f, -0.5f, 0.5f, -0.5f }; break;
     }
     if (swap) { std::swap (x.ll, x.lr); std::swap (x.rl, x.rr); } // swap the inputs
+    if (soloInPlace && m == MonitorMode::Left)  { x.rl = 0; x.rr = 0; }
+    if (soloInPlace && m == MonitorMode::Right) { x.ll = 0; x.lr = 0; }
     return x;
 }
 
@@ -32,9 +35,9 @@ class MonitorMatrix
 public:
     void prepare (double sampleRate) { rampLen = std::max (1, (int) (sampleRate * 0.01)); }
 
-    void process (float* L, float* R, int n, MonitorMode mode, bool swap)
+    void process (float* L, float* R, int n, MonitorMode mode, bool swap, bool soloInPlace = false)
     {
-        const Matrix2 target = monitorMatrix (mode, swap);
+        const Matrix2 target = monitorMatrix (mode, swap, soloInPlace);
         if (! ramping && same (cur, target))
         {
             if (same (cur, Matrix2 {})) return; // plain stereo: nothing to do
