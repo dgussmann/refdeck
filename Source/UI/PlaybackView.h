@@ -85,8 +85,8 @@ public:
 
         matchOnBtn.setClickingTogglesState (true);
         matchOnBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.55f));
-        matchOnBtn.setTooltip ("Loudness matching on/off (keeps the match values)");
-        matchOnAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::matchOn, matchOnBtn);
+        matchOnBtn.setTooltip ("ON: Match levels every reference.  OFF: only the selected reference");
+        matchOnAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::matchAll, matchOnBtn);
         addAndMakeVisible (matchOnBtn);
 
         // loop / cue
@@ -164,7 +164,7 @@ public:
         const int mode = (int) proc.apvts.getRawParameterValue (ParamIDs::monitorMode)->load();
         for (int i = 0; i < monitorBtns.size(); ++i) monitorBtns[i]->setToggleState (i == mode, juce::dontSendNotification);
         swapBtn.setToggleState (proc.apvts.getRawParameterValue (ParamIDs::swapLR)->load() > 0.5f, juce::dontSendNotification);
-        matchOnBtn.setButtonText (proc.isMatchOn() ? "Loudness match: ON" : "Loudness match: OFF");
+        matchOnBtn.setButtonText (proc.isMatchAll() ? "Match all references: ON" : "Match all references: OFF");
 
         const int type = (int) proc.apvts.getRawParameterValue (ParamIDs::filterType)->load();
         const bool on = proc.apvts.getRawParameterValue (ParamIDs::filterOn)->load() > 0.5f;
@@ -457,7 +457,7 @@ private:
     BigABButton bigAB;
     WaveformView wave;
     juce::OwnedArray<juce::TextButton> monitorBtns, typeBtns, bandBtns;
-    juce::TextButton swapBtn { "Swap" }, loopBtn { "Loop" }, cueZeroBtn { "Cue to start" }, matchOnBtn { "Loudness match: ON" };
+    juce::TextButton swapBtn { "Swap" }, loopBtn { "Loop" }, cueZeroBtn { "Cue to start" }, matchOnBtn { "Match all references: ON" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchOnAtt;
     juce::TextButton setBtn { "Set" }, resetBtn { "Reset" }, spotBtn { "Spot" };
     juce::OwnedArray<juce::Label> offsetFields;

@@ -130,6 +130,14 @@ int main()
         r = computeMatch (MatchMode::Quietest, -10.0f, refs, 0, -14.0f);
         check (r.ok && std::abs (r.mixGainDb + 2) < 1e-4 && std::abs (r.refGainDb[0] + 3) < 1e-4 && std::abs (r.refGainDb[1]) < 1e-4,
                "match to quietest (-12)", r.mixGainDb);
+        r = computeMatch (MatchMode::BToA, -14.0f, refs, 1, -14.0f, false);
+        check (r.ok && r.applies[1] && ! r.applies[0] && std::abs (r.refGainDb[1] + 2) < 1e-4,
+               "match all OFF: only the selected ref is matched", r.refGainDb[1]);
+        std::vector<float> refs2 { -20.0f, -12.0f };
+        r = computeMatch (MatchMode::Quietest, -10.0f, refs2, 1, -14.0f, true);
+        check (r.ok && std::abs (r.mixGainDb + 10) < 1e-4, "quietest, match all ON: everything to -20", r.mixGainDb);
+        r = computeMatch (MatchMode::Quietest, -10.0f, refs2, 1, -14.0f, false);
+        check (r.ok && std::abs (r.mixGainDb + 2) < 1e-4 && ! r.applies[0], "quietest, match all OFF: mix and selected to -12", r.mixGainDb);
         r = computeMatch (MatchMode::BToA, -100.0f, refs, 0, -14.0f);
         check (! r.ok, "match B to A refuses without a mix measurement", 0);
     }

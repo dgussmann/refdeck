@@ -56,7 +56,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     syncHereBtn.setTooltip ("Line the reference's cue point up with Ableton's current position");
     syncHereBtn.onClick = [this] { proc.setSyncStartHere(); };
 
-    matchModeBox.addItemList ({ "All to A (your mix)", "All to B (selected ref)", "All to target", "All to quietest" }, 1);
+    matchModeBox.addItemList ({ "To A (your mix)", "To B (selected ref)", "To target", "To quietest" }, 1);
     matchModeBox.setTooltip ("What Match levels everything to: your mix, the selected reference, the target LUFS (Settings), or the quietest track");
     updateMatchModeLabels();
     matchModeBox.setSelectedItemIndex (proc.matchMode.load(), juce::dontSendNotification);
@@ -66,8 +66,8 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     matchBtn.setButtonText ("Match");
     matchOnBtn.setClickingTogglesState (true);
     matchOnBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.55f));
-    matchOnBtn.setTooltip ("Turn loudness matching on or off without losing the match. Switch it to hear the real level difference");
-    matchOnAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::matchOn, matchOnBtn);
+    matchOnBtn.setTooltip ("ON: Match levels your mix and every reference.  OFF: Match only levels the selected reference (and your mix)");
+    matchOnAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::matchAll, matchOnBtn);
     addAndMakeVisible (matchOnBtn);
     clearMatchBtn.onClick = [this] { proc.clearMatch(); matchMessage.clear(); };
     resetMetersBtn.setTooltip ("Reset the loudness meters (integrated, true peak) and history");
@@ -300,7 +300,7 @@ void RefDeckEditor::timerCallback()
         filterBar.tick();
     }
     updateABButtons();
-    matchOnBtn.setButtonText (proc.isMatchOn() ? "Match: ON" : "Match: OFF");
+    matchOnBtn.setButtonText (proc.isMatchAll() ? "Match all: ON" : "Match all: OFF");
     if (std::abs (shownTarget - proc.targetLufs.load()) > 0.01f) updateMatchModeLabels();
 
     const int n = proc.getNumTracks(), sel = proc.getSelectedIndex();
@@ -323,9 +323,7 @@ void RefDeckEditor::timerCallback()
         {
             const float ga = proc.getStoredMatchGainA();
             float gb = 0; if (auto t = proc.getTrack (sel)) gb = t->matchGainDb.load();
-            if ((std::abs (ga) > 0.01f || std::abs (gb) > 0.01f) && ! proc.isMatchOn())
-                s = "Matching OFF  (A " + Theme::formatDb (ga) + "  B " + Theme::formatDb (gb) + " dB stored)";
-            else if (std::abs (ga) > 0.01f || std::abs (gb) > 0.01f)
+            if (std::abs (ga) > 0.01f || std::abs (gb) > 0.01f)
                 s = "Matched:  A " + Theme::formatDb (ga) + " dB   B " + Theme::formatDb (gb) + " dB";
             else
                 s = "Mix measured: " + Theme::formatLufs (proc.meterA.getIntegrated()) + " LUFS (" + Theme::formatTime (proc.meterA.getMeasuredSeconds()) + ")";
@@ -413,7 +411,7 @@ void RefDeckEditor::setPage (Page p)
 void RefDeckEditor::updateMatchModeLabels()
 {
     shownTarget = proc.targetLufs.load();
-    matchModeBox.changeItemText (3, "All to target (" + juce::String (shownTarget, 0) + " LUFS)");
+    matchModeBox.changeItemText (3, "To target (" + juce::String (shownTarget, 0) + " LUFS)");
 }
 
 void RefDeckEditor::doMatch()

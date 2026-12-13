@@ -23,7 +23,7 @@ namespace ParamIDs
     inline constexpr const char* filterType = "filterType";
     inline constexpr const char* monitorMode= "monitorMode";
     inline constexpr const char* swapLR     = "swapLR";
-    inline constexpr const char* matchOn    = "matchOn";
+    inline constexpr const char* matchAll   = "matchAll";
 }
 
 enum class PlayMode { Sync = 0, Latch, Cue, Manual };
@@ -115,12 +115,10 @@ public:
     // ---- loudness matching ----
     bool applyMatch();                      // uses matchMode/targetLufs; false if there was nothing to match against
     void clearMatch();
-    // Match gains as heard: 0 dB while the Match on/off switch is off. The stored values are kept.
-    bool isMatchOn() const { return pMatchOn->load() > 0.5f; }
-    float getMatchGainA() const { return isMatchOn() ? matchGainA.load() : 0.0f; }
+    float getMatchGainA() const { return matchGainA.load(); }
     float getStoredMatchGainA() const { return matchGainA.load(); }
-    float getTrackMatch (const RefTrack& t) const { return isMatchOn() ? t.matchGainDb.load() : 0.0f; }
-    void setMatchOn (bool on);
+    float getTrackMatch (const RefTrack& t) const { return t.matchGainDb.load(); }
+    bool isMatchAll() const { return pMatchAll->load() > 0.5f; }
 
     // ---- editor lifecycle ----
     void editorClosing();
@@ -179,7 +177,7 @@ private:
     std::atomic<float>* pFilterOn = nullptr; std::atomic<float>* pFilterFreq = nullptr;
     std::atomic<float>* pFilterWidth = nullptr; std::atomic<float>* pFilterSlope = nullptr;
     std::atomic<float>* pFilterType = nullptr;  std::atomic<float>* pMonitorMode = nullptr;
-    std::atomic<float>* pSwapLR = nullptr;     std::atomic<float>* pMatchOn = nullptr;
+    std::atomic<float>* pSwapLR = nullptr;     std::atomic<float>* pMatchAll = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RefDeckProcessor)
 };

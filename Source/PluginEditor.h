@@ -54,7 +54,7 @@ private:
     juce::TextButton playBtn { "Play" }, syncHereBtn { "Sync here" }, prevBtn { "<" }, nextBtn { ">" };
     juce::ComboBox matchModeBox;
     juce::TextButton matchBtn { "Match loudness" }, clearMatchBtn { "Clear" }, resetMetersBtn { "Reset meters" };
-    juce::TextButton matchOnBtn { "Match: ON" };
+    juce::TextButton matchOnBtn { "Match all: ON" };
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> matchOnAtt;
     juce::TextButton settingsBtn { "Settings" }, compactBtn { "Compact" };
     juce::Label matchInfo;

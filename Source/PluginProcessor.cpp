@@ -32,7 +32,7 @@ RefDeckProcessor::RefDeckProcessor()
     pFilterType = apvts.getRawParameterValue (ParamIDs::filterType);
     pMonitorMode= apvts.getRawParameterValue (ParamIDs::monitorMode);
     pSwapLR     = apvts.getRawParameterValue (ParamIDs::swapLR);
-    pMatchOn    = apvts.getRawParameterValue (ParamIDs::matchOn);
+    pMatchAll   = apvts.getRawParameterValue (ParamIDs::matchAll);
 
     meterA.prepare (48000.0);
     meterB.prepare (48000.0);
@@ -70,7 +70,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout RefDeckProcessor::createLayo
     l.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::monitorMode, 1 }, "Monitor",
                                                    StringArray { "Stereo", "Mono", "Left", "Right", "Sides" }, 0));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::swapLR, 1 }, "Swap L/R", false));
-    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::matchOn, 1 }, "Loudness match on", true));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::matchAll, 1 }, "Match all references", true));
     return l;
 }
 
@@ -564,23 +564,12 @@ bool RefDeckProcessor::applyMatch()
     auto snap = getTracksSnapshot();
     std::vector<float> ref;
     for (auto& t : snap) ref.push_back (t->state.load() == RefTrack::Ready ? t->lufs.load() : -100.0f);
-    const auto r = computeMatch ((MatchMode) matchMode.load(), meterA.getIntegrated(), ref, getSelectedIndex(), targetLufs.load());
+    const auto r = computeMatch ((MatchMode) matchMode.load(), meterA.getIntegrated(), ref, getSelectedIndex(), targetLufs.load(), isMatchAll());
     if (! r.ok) return false;
-    setMatchOn (true);
     matchGainA.store (r.mixGainDb);
-    for (size_t i = 0; i < snap.size(); ++i) snap[i]->matchGainDb.store (r.refGainDb[i]);
+    for (size_t i = 0; i < snap.size(); ++i) if (r.applies[i]) snap[i]->matchGainDb.store (r.refGainDb[i]);
     sendChangeMessage();
     return true;
-}
-
-void RefDeckProcessor::setMatchOn (bool on)
-{
-    if (auto* p = apvts.getParameter (ParamIDs::matchOn))
-    {
-        p->beginChangeGesture();
-        p->setValueNotifyingHost (on ? 1.0f : 0.0f);
-        p->endChangeGesture();
-    }
 }
 
 void RefDeckProcessor::clearMatch()
