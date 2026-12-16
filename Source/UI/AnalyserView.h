@@ -36,7 +36,7 @@ inline void setParamPlain (juce::AudioProcessorValueTreeState& s, const char* id
 class AnalyserView : public juce::Component
 {
 public:
-    AnalyserView (RefDeckProcessor& p, Analyser& a) : proc (p), analyser (a) {}
+    AnalyserView (RefDeckProcessor& p, Analyser& a) : proc (p), analyser (a) { setOpaque (true); }
 
     Page page = Page::Spectrum;
     Layout layout = Layout::Layered;
@@ -63,12 +63,19 @@ public:
     bool histI = false, histS = true, histM = false;
     double loudHistSeconds = 60.0;  // 0 = fit
     bool frozen = false;            // badge when the graphs are paused / latched
+    juce::uint32 lastBlocks = 0;
+    int staleTicks = 0;
 
     // called by the editor at ~30 Hz (not while frozen or latched)
     void tick()
     {
         const float gain[2] = { proc.getMatchGainA(), currentTrackMatch() };
-        const bool running[2] = { proc.isHostPlaying(), proc.refRunning.load() };
+        // audio has to keep arriving: if the host stops calling us (sleep, audio dropout)
+        // while still reporting "playing", stop counting rather than repeating stale values
+        const auto blocks = proc.blocksProcessed.load (std::memory_order_relaxed);
+        if (blocks != lastBlocks) { lastBlocks = blocks; staleTicks = 0; } else ++staleTicks;
+        const bool fresh = staleTicks < 15;   // ~0.5 s at 30 Hz
+        const bool running[2] = { fresh && proc.isHostPlaying(), fresh && proc.refRunning.load() };
         const refdeck::LoudnessMeter* m[2] = { &proc.meterA, &proc.meterB };
         const refdeck::LoudnessMeter* mf[2] = { &proc.meterAF, &proc.meterBF };
         for (int s = 0; s < 2; ++s)
@@ -96,6 +103,13 @@ public:
     void paint (juce::Graphics& g) override
     {
         g.fillAll (Theme::panel);
+        if (! showA && ! showB)
+        {
+            g.setColour (Theme::textDim); g.setFont (Theme::font (15.0f));
+            g.drawText ("Both streams are hidden. Turn on A or B (top right of this page) to show the graphs.",
+                        getLocalBounds().reduced (20), juce::Justification::centred);
+            return;
+        }
         if (page == Page::Loudness) { paintLoudness (g); paintFrozen (g); return; }
         if (page == Page::StereoImage) { paintImage (g); return; }
         if (page == Page::Correlation && corrHistory) { paintCorrHistory (g); return; }

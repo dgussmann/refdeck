@@ -209,6 +209,7 @@ void RefDeckProcessor::renderReference (RefTrack* t, float* L, float* R, int n, 
 
 void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
+    blocksProcessed.fetch_add (1, std::memory_order_relaxed);
     juce::ScopedNoDenormals noDenormals;
     const int n = buffer.getNumSamples();
     if (n <= 0) return;

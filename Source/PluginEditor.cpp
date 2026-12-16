@@ -32,6 +32,7 @@ namespace
 RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), proc (p)
 {
     setLookAndFeel (&lnf);
+    setOpaque (true);   // paint() fills the whole editor; avoids macOS compositing artefacts
     setWantsKeyboardFocus (true);
 
     // ---- A / B ----

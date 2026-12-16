@@ -133,6 +133,8 @@ public:
     void setUseGlobalSync (bool global);
     double getHostTimeSec() const { return hostTimeSec.load(); }
     bool isHostPlaying() const { return hostPlaying.load(); }
+    // counts audio blocks; the analyser treats a stream as stopped when this stops moving
+    std::atomic<juce::uint32> blocksProcessed { 0 };
     double getSampleRateSafe() const { return currentRate.load(); }
     double getHostBpm() const { return hostBpm.load(); }
     int getTimeSigNum() const { return timeSigNum.load(); }
