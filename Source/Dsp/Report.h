@@ -1,0 +1,488 @@
+#pragma once
+// Mix report: compares the mix's profile with one or more reference profiles across every metric RefDeck
+// measures, and turns the differences into findings and prioritised recommendations.
+// Produces a simple document (headings, paragraphs, bullets, tables) that the plugin shows on screen and
+// exports as PDF or Word. Plain C++ so it can be tested without JUCE.
+
+#include "Profile.h"
+#include "MusicalTime.h"
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace refdeck
+{
+
+struct DocBlock
+{
+    enum Type { Title, Heading, SubHeading, Paragraph, Bullet, Table, Small };
+    Type type = Paragraph;
+    std::string text;
+    std::vector<std::string> header;
+    std::vector<std::vector<std::string>> rows;
+    std::vector<float> colWeights;       // relative column widths
+    std::vector<int> rowStyle;           // 0 normal, 1 bold (your mix), 2 dim (reference rows), 3 highlight
+};
+
+struct Document
+{
+    std::string title;
+    std::vector<DocBlock> blocks;
+    void add (DocBlock::Type type, const std::string& t) { DocBlock b; b.type = type; b.text = t; blocks.push_back (std::move (b)); }
+    void title1 (const std::string& t) { add (DocBlock::Title, t); }
+    void h1 (const std::string& t) { add (DocBlock::Heading, t); }
+    void h2 (const std::string& t) { add (DocBlock::SubHeading, t); }
+    void para (const std::string& t) { add (DocBlock::Paragraph, t); }
+    void small (const std::string& t) { add (DocBlock::Small, t); }
+    void bullet (const std::string& t) { add (DocBlock::Bullet, t); }
+    DocBlock& table (std::vector<std::string> header, std::vector<float> weights)
+    {
+        DocBlock b; b.type = DocBlock::Table; b.header = std::move (header); b.colWeights = std::move (weights);
+        blocks.push_back (std::move (b));
+        return blocks.back();
+    }
+};
+
+struct NamedProfile { std::string name; AudioProfile profile; double lengthSec = 0; };
+
+struct ReportOptions
+{
+    float psrTarget = 8.0f;
+    std::string mixName = "Your mix";
+    std::string dateText;
+    double bpm = 0; int timeSigNum = 4, timeSigDen = 4;   // to show problem moments as bars (0 = unknown)
+};
+
+namespace reportdetail
+{
+    inline std::string f (double v, int dec = 1, bool sign = false)
+    {
+        if (v <= -99.0) return "-inf";
+        char b[32];
+        std::snprintf (b, sizeof b, sign ? "%+.*f" : "%.*f", dec, v);
+        std::string s (b);
+        if (s == "-0.0" || s == "+0.0" || s == "-0") s = dec > 0 ? "0.0" : "0";
+        return s;
+    }
+    inline std::string pct (double v) { char b[16]; std::snprintf (b, sizeof b, "%.0f%%", v * 100.0); return b; }
+    inline std::string time (double s)
+    {
+        if (s < 0) s = 0;
+        const int m = (int) (s / 60.0); const int sec = (int) (s - m * 60.0);
+        char b[16]; std::snprintf (b, sizeof b, "%d:%02d", m, sec); return b;
+    }
+    inline std::string hz (double h)
+    {
+        char b[16];
+        if (h >= 1000.0) std::snprintf (b, sizeof b, h >= 10000 ? "%.0f kHz" : "%.1f kHz", h / 1000.0);
+        else std::snprintf (b, sizeof b, "%.0f Hz", h);
+        std::string s (b);
+        auto p = s.find (".0 kHz"); if (p != std::string::npos) s.erase (p, 2);
+        return s;
+    }
+
+    struct Stat { double mean = 0, lo = 0, hi = 0; };
+    template <typename Fn> Stat stat (const std::vector<NamedProfile>& refs, Fn get)
+    {
+        Stat s; bool first = true; double sum = 0; int n = 0;
+        for (auto& r : refs)
+        {
+            const double v = get (r.profile);
+            sum += v; ++n;
+            if (first) { s.lo = s.hi = v; first = false; } else { s.lo = std::min (s.lo, v); s.hi = std::max (s.hi, v); }
+        }
+        s.mean = n ? sum / n : 0.0;
+        return s;
+    }
+    inline std::string range (const Stat& s, int dec = 1, bool sign = false, int n = 2)
+    {
+        if (n < 2) return "-";
+        return f (s.lo, dec, sign) + " to " + f (s.hi, dec, sign);
+    }
+
+    struct OctaveInfo { const char* name; const char* sources; };
+    inline OctaveInfo octaveInfo (double centre)
+    {
+        if (centre < 45)    return { "deep sub", "sub bass, 808 tails and the very bottom of the kick" };
+        if (centre < 90)    return { "sub", "the kick's fundamental and the sub bass" };
+        if (centre < 180)   return { "bass body", "the bass's body, the kick's punch and toms" };
+        if (centre < 360)   return { "low-mids (warmth / mud)", "bass harmonics, pads, guitars and vocal body" };
+        if (centre < 720)   return { "lower mids (boxiness)", "pads, synths, snare body and reverb build-up" };
+        if (centre < 1400)  return { "mids (honk / nasal)", "leads, vocals and the snare" };
+        if (centre < 2800)  return { "upper mids (bite)", "leads, vocals, guitars and bass distortion" };
+        if (centre < 5600)  return { "presence", "vocal presence, snare crack, hats and distorted bass" };
+        if (centre < 11000) return { "brilliance", "hats, cymbals and sibilance" };
+        return { "air", "cymbals, air and reverb shimmer" };
+    }
+
+    struct Rec { int priority; std::string area, finding, action; };   // priority 0 high .. 2 low
+    inline const char* prioName (int p) { return p == 0 ? "High" : p == 1 ? "Medium" : "Low"; }
+}
+
+// Build the report. `refs` must hold at least one valid profile.
+inline Document buildReport (const AudioProfile& mix, const std::vector<NamedProfile>& refs, const ReportOptions& opt)
+{
+    using namespace reportdetail;
+    Document d;
+    d.title = "RefDeck mix report";
+    const int nRefs = (int) refs.size();
+    const bool many = nRefs > 1;
+    std::vector<Rec> recs;
+    std::vector<std::string> matches;   // what already lines up
+
+    auto refAvgName = [&] { return many ? std::string ("the references") : std::string ("the reference"); };
+    auto refPoss = [&] { return many ? std::string ("the references'") : std::string ("the reference's"); };
+
+    // ---------------- headline numbers ----------------
+    const Stat I   = stat (refs, [] (const AudioProfile& p) { return (double) p.integrated; });
+    const Stat TP  = stat (refs, [] (const AudioProfile& p) { return (double) p.truePeak; });
+    const Stat PLR = stat (refs, [] (const AudioProfile& p) { return (double) p.plr; });
+    const Stat PSR = stat (refs, [] (const AudioProfile& p) { return (double) p.psrMedian; });
+    const Stat P10 = stat (refs, [] (const AudioProfile& p) { return (double) p.psrP10; });
+    const Stat P90 = stat (refs, [] (const AudioProfile& p) { return (double) p.psrP90; });
+    const Stat LRA = stat (refs, [] (const AudioProfile& p) { return (double) std::max (0.0f, p.lra); });
+    const Stat ABV = stat (refs, [&] (const AudioProfile& p) { return (double) p.shareAtOrAbove (opt.psrTarget); });
+    const Stat WL  = stat (refs, [] (const AudioProfile& p) { return (double) p.widthLow; });
+    const Stat WH  = stat (refs, [] (const AudioProfile& p) { return (double) p.widthHigh; });
+    const Stat CA  = stat (refs, [] (const AudioProfile& p) { return (double) p.corrAll; });
+    const Stat CL  = stat (refs, [] (const AudioProfile& p) { return (double) p.corrLowAll; });
+
+    // ---- loudness ----
+    const double dI = mix.integrated - I.mean;
+    if (dI <= -1.0)
+    {
+        const double headroom = std::max (0.0, -1.0 - (double) mix.truePeak);        // unused room below a -1 dBTP ceiling
+        const double fromCeiling = std::min (-dI, headroom);
+        const double fromDensity = -dI - fromCeiling;
+        std::string act;
+        if (fromCeiling >= 0.5)
+            act += "Your peaks only reach " + f (mix.truePeak) + " dBTP, so about " + f (fromCeiling) + " dB can come from simply raising the level into the limiter "
+                   "(Utility gain or the limiter's input) until the true peak sits at -1 dBTP. ";
+        if (fromDensity >= 0.5)
+            act += "The other " + f (fromDensity) + " dB has to come from density: shave 1-2 dB off the drum peaks with a clipper or saturation before the limiter, "
+                   "then add the limiter drive in small steps (keep its gain reduction under about 4-5 dB). ";
+        act += "Keep the ceiling at -1 dBTP.";
+        recs.push_back ({ dI <= -3.0 ? 0 : 1, "Loudness", "Your mix is " + f (-dI) + " dB quieter than " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS integrated).", act });
+    }
+    else if (dI >= 1.0)
+    {
+        std::string act = "Turn down the drive into the limiter by about " + f (dI) + " dB";
+        if (mix.plr < PLR.mean - 1.0) act += " - your mix is also more squashed than " + refAvgName() + ", so backing off will bring the punch back";
+        act += ". Streaming services turn loud masters down anyway, so the extra level buys nothing there.";
+        recs.push_back ({ dI >= 3.0 ? 0 : 1, "Loudness", "Your mix is " + f (dI) + " dB louder than " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS).", act });
+    }
+    else matches.push_back ("Loudness: within 1 dB of " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS).");
+
+    // ---- true peak ----
+    if (mix.truePeak > -1.0f)
+    {
+        std::string act = "Set the master limiter to True Peak mode with the ceiling at -1.0 dB (or lower), so peaks between samples don't distort after MP3/AAC conversion.";
+        if (TP.hi > 0.0) act += " Some references peak above 0 dBTP; that is common for club masters but isn't worth copying.";
+        recs.push_back ({ mix.truePeak > 0.0f ? 0 : 1, "Peaks", "Your mix's true peak reaches " + f (mix.truePeak, 1, true) + " dBTP, above the usual -1 dBTP safety margin.", act });
+    }
+    else matches.push_back ("True peak: " + f (mix.truePeak) + " dBTP, inside the -1 dBTP safety margin.");
+
+    // ---- density (PSR) ----
+    const double dPsr = mix.psrMedian - PSR.mean;
+    if (dPsr >= 1.0)
+        recs.push_back ({ dPsr >= 2.0 ? 0 : 1, "Dynamics",
+            "Your mix is less dense: its typical PSR is " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ", so its hits stick out " + f (dPsr) + " dB further above the body of the sound.",
+            "Bring the peaks closer to the body: 1-2 dB of clipping or saturation on the drum bus, gentle glue compression on the master (2:1, slow attack, 1-3 dB of gain reduction), then a little more limiter. Re-check until the typical PSR is near " + f (PSR.mean) + " dB." });
+    else if (dPsr <= -1.0)
+        recs.push_back ({ dPsr <= -2.0 ? 0 : 1, "Dynamics",
+            "Your mix is more squashed: typical PSR " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ".",
+            "Back off the processing that flattens the peaks: lower the limiter input or the drum clipper by about " + f (-dPsr) + " dB, or raise the bus compressor's threshold. The kick and snare should snap again." });
+    else matches.push_back ("Density (PSR): typical " + f (mix.psrMedian) + " dB vs " + f (PSR.mean) + " dB.");
+
+    // ---- contrast within the song ----
+    const double spreadMix = mix.psrP90 - mix.psrP10, spreadRef = P90.mean - P10.mean;
+    if (spreadMix < spreadRef - 2.0)
+        recs.push_back ({ 2, "Dynamics", "Your mix's density hardly changes through the song (PSR spread " + f (spreadMix) + " dB vs " + f (spreadRef) + " dB): accents and fills are being flattened.",
+            "Let phrase starts and impacts through: a slower attack on the bus compressor, less clipping on crashes and impacts, or 1-2 dB more level on the hits that start each section." });
+    else if (spreadMix > spreadRef + 3.0)
+        recs.push_back ({ 2, "Dynamics", "Your mix's density varies a lot more than " + refPoss() + " (PSR spread " + f (spreadMix) + " dB vs " + f (spreadRef) + " dB).",
+            "Find the moments where your PSR jumps (Dynamics page, PSR view) - usually a hit that is much louder than the rest, or a section with much less going on - and even them out." });
+
+    const double dLra = std::max (0.0f, mix.lra) - LRA.mean;
+    if (dLra <= -2.0)
+        recs.push_back ({ 1, "Arrangement", "Less contrast between sections: loudness range " + f (mix.lra) + " LU vs " + f (LRA.mean) + " LU.",
+            "Make breakdowns and intros quieter and sparser (drop the sub and drums, thin the mids) so the drops land harder. Automating the bus compressor or limiter input down in the breaks also helps." });
+    else if (dLra >= 3.0)
+        recs.push_back ({ 1, "Arrangement", "More contrast between sections than " + refAvgName() + ": loudness range " + f (mix.lra) + " LU vs " + f (LRA.mean) + " LU.",
+            "If the quiet sections feel too far away, bring them up 1-3 dB, or add a sustained layer (pad, noise, sub drone) to them." });
+    else matches.push_back ("Section contrast: loudness range " + f (mix.lra) + " LU vs " + f (LRA.mean) + " LU.");
+
+    // ---------------- tonal balance (octaves, loudness-matched) ----------------
+    struct TonalRow { double centre; double mix, mean, lo, hi, diff; bool flag; };
+    std::vector<TonalRow> tonal;
+    const auto& octs = mix.octaves;
+    for (size_t b = 0; b < octs.size(); ++b)
+    {
+        TonalRow t { octs[b].centre, octs[b].relDb, 0, 0, 0, 0, false };
+        const Stat s = stat (refs, [b] (const AudioProfile& p) { return b < p.octaves.size() ? (double) p.octaves[b].relDb : -120.0; });
+        t.mean = s.mean; t.lo = s.lo; t.hi = s.hi; t.diff = t.mix - t.mean;
+        const double tol = many ? 1.0 : 0.0;
+        const bool outside = t.mix > t.hi + tol || t.mix < t.lo - tol;
+        t.flag = std::abs (t.diff) >= (many ? 2.0 : 2.5) && (outside || ! many) && t.mean > -110.0;
+        tonal.push_back (t);
+    }
+    // group neighbouring flagged octaves that lean the same way into one recommendation
+    for (size_t i = 0; i < tonal.size();)
+    {
+        if (! tonal[i].flag) { ++i; continue; }
+        size_t j = i;
+        while (j + 1 < tonal.size() && tonal[j + 1].flag && (tonal[j + 1].diff > 0) == (tonal[i].diff > 0)) ++j;
+        double maxAbs = 0, avg = 0;
+        for (size_t k = i; k <= j; ++k) { maxAbs = std::max (maxAbs, std::abs (tonal[k].diff)); avg += tonal[k].diff; }
+        avg /= (double) (j - i + 1);
+        const bool more = avg > 0;
+        const double lo = tonal[i].centre, hi = tonal[j].centre;
+        const auto info = octaveInfo (std::sqrt (lo * hi));
+        const std::string where = i == j ? "around " + hz (lo) : hz (lo) + " to " + hz (hi);
+        const std::string name = i == j ? std::string (info.name) : octaveInfo (lo).name + std::string (" to ") + octaveInfo (hi).name;
+        const double amount = std::min (4.0, std::max (1.0, std::round (std::abs (avg) * 0.75 * 2.0) / 2.0));
+        std::string eqShape = i == 0 ? (more ? "a low shelf cut" : "a low shelf boost")
+                            : j == tonal.size() - 1 ? (more ? "a high shelf cut" : "a high shelf boost")
+                            : (more ? "a broad bell cut (Q about 0.7)" : "a broad bell boost (Q about 0.7)");
+        std::string act = (more ? "Turn down " : "Bring up ") + std::string (info.sources) + ". On the master, " + eqShape + " of about " + f (amount) + " dB " + where + " gets you most of the way.";
+        if (maxAbs > 5.0) act += " The gap is too big for master EQ alone: fix it with the track levels or the sounds themselves.";
+        if (! more && tonal[i].centre >= 2000)
+            act += " Saturating or distorting the bass and leads adds energy here more naturally than EQ.";
+        if (more && tonal[i].centre < 45)
+            act += " A low cut at 25-30 Hz removes rumble you can't hear but the limiter has to deal with.";
+        recs.push_back ({ maxAbs >= 4.0 ? 0 : maxAbs >= 3.0 ? 1 : 2, "Tone",
+            std::string (more ? "More " : "Less ") + name + " than " + refAvgName() + " (" + where + "): " + f (avg, 1, true) + " dB on average, up to " + f (maxAbs) + " dB, with both tracks at the same loudness.",
+            act });
+        i = j + 1;
+    }
+    {
+        int ok = 0; for (auto& t : tonal) if (! t.flag) ++ok;
+        if (ok == (int) tonal.size()) matches.push_back ("Tonal balance: every octave is within " + std::string (many ? "the references' range" : "2.5 dB of the reference") + ".");
+        else if (ok >= 7) matches.push_back ("Tonal balance: " + std::to_string (ok) + " of " + std::to_string (tonal.size()) + " octaves already line up.");
+    }
+
+    // ---------------- stereo ----------------
+    if (mix.widthLow > 0.05f && mix.widthLow > WL.mean + 0.03)
+        recs.push_back ({ mix.widthLow > 0.12f ? 0 : 1, "Stereo", "Your low end (below 160 Hz) is wider than " + refPoss() + ": " + pct (mix.widthLow) + " side signal vs " + pct (WL.mean) + ".",
+            "Make the bass mono: Utility with Bass Mono at 120-160 Hz on the master, and narrow (Width 0%) the sub, 808 and any widened bass layers at the source. Stereo bass loses power on club systems and in mono." });
+    {
+        // phase per octave: bands whose quietest-moment correlation goes clearly negative where the references' doesn't
+        std::vector<std::string> bad;
+        bool lowBad = false;
+        for (size_t b = 0; b < mix.octaves.size(); ++b)
+        {
+            const Stat s = stat (refs, [b] (const AudioProfile& p) { return b < p.octaves.size() ? (double) p.octaves[b].corrLow : 1.0; });
+            if (mix.octaves[b].corrLow < -0.1f && mix.octaves[b].corrLow < s.mean - 0.25)
+            {
+                bad.push_back (hz (mix.octaves[b].centre) + " (" + f (mix.octaves[b].corrLow, 2, true) + ", " + pct (mix.octaves[b].corrNegShare) + " of the time below 0)");
+                if (mix.octaves[b].centre < 180) lowBad = true;
+            }
+        }
+        if (! bad.empty())
+        {
+            std::string list; for (size_t i = 0; i < bad.size(); ++i) list += (i ? "; " : "") + bad[i];
+            std::string act = lowBad ? "Below about 160 Hz this cancels in mono and on club systems: put Bass Mono (Utility, 120-160 Hz) on the master and remove chorus, phasers, wideners or Haas delays from the bass and sub tracks. "
+                                     : "";
+            act += "Above that, find the widest layers (Stereo page) and reduce their width or chorus; check with Monitor set to Mono that nothing important disappears.";
+            if (! mix.phaseMoments.empty())
+            {
+                std::string when;
+                const size_t shown = std::min<size_t> (mix.phaseMoments.size(), 8);
+                for (size_t i = 0; i < shown; ++i)
+                {
+                    const auto& m = mix.phaseMoments[i];
+                    std::string w = time (m.startSec);
+                    if (m.endSec - m.startSec > 1.5) w += "-" + time (m.endSec);
+                    if (m.hostTime && opt.bpm > 0)
+                    {
+                        const auto bb = secondsToBarsBeats (m.startSec, opt.bpm, opt.timeSigNum, opt.timeSigDen);
+                        w += " (bar " + std::to_string (bb.bar) + ")";
+                    }
+                    when += (i ? ", " : "") + w;
+                }
+                if (mix.phaseMoments.size() > shown) when += " and " + std::to_string (mix.phaseMoments.size() - shown) + " more";
+                act += " The low end went out of phase at " + when + (mix.phaseMoments[0].hostTime ? " (song position)" : " (time into the analysis)") + ".";
+            }
+            recs.push_back ({ lowBad ? 0 : 1, "Phase", "Parts of your mix go out of phase (correlation at its lowest moments): " + list + ".", act });
+        }
+        else matches.push_back ("Phase: no band goes clearly out of phase.");
+    }
+    const double dW = mix.widthHigh - WH.mean;
+    if (dW >= 0.08)
+        recs.push_back ({ 2, "Stereo", "Your mix is wider above 160 Hz: " + pct (mix.widthHigh) + " side signal vs " + pct (WH.mean) + ".",
+            "If it sounds diffuse or weak in mono, reduce width on the busiest layers (pads, leads, FX) rather than on the master." });
+    else if (dW <= -0.06)
+        recs.push_back ({ 2, "Stereo", "Your mix is narrower above 160 Hz: " + pct (mix.widthHigh) + " side signal vs " + pct (WH.mean) + ".",
+            "Add width to hats, FX, pads or backing layers (panning, short stereo delays, chorus) - keep the kick, bass, snare and lead vocal centred." });
+    else matches.push_back ("Stereo width: " + pct (mix.widthHigh) + " vs " + pct (WH.mean) + " side signal above 160 Hz.");
+
+    {
+        // balance: power lean per octave (dB louder on one side)
+        auto leanDb = [] (float b) { b = std::clamp (b, -0.99f, 0.99f); return 10.0 * std::log10 ((1.0 + b) / (1.0 - b)); };
+        std::vector<std::string> leans;
+        for (auto& o : mix.octaves)
+            if (std::abs (leanDb (o.balance)) >= 1.0 && o.relDb > -60.0f)
+                leans.push_back (hz (o.centre) + " leans " + (o.balance > 0 ? "right" : "left") + " by " + f (std::abs (leanDb (o.balance))) + " dB");
+        if (! leans.empty())
+        {
+            std::string list; for (size_t i = 0; i < leans.size(); ++i) list += (i ? "; " : "") + leans[i];
+            recs.push_back ({ std::abs (leanDb (mix.balanceAll)) >= 1.0 ? 1 : 2, "Balance", "Your mix is off-centre: " + list + ".",
+                "Look at the Stereo Image page to find the element that sits to one side in that range (often a panned synth or an auto-pan), and re-centre or balance it." });
+        }
+        else matches.push_back ("Left/right balance: centred in every octave.");
+    }
+    if (mix.corrAll < CA.mean - 0.15)
+        recs.push_back ({ 2, "Stereo", "Overall correlation is lower than " + refPoss() + " (" + f (mix.corrAll, 2) + " vs " + f (CA.mean, 2) + "): the mix will lose more in mono.",
+            "Reduce stereo wideners and very wide reverbs; check the mix in mono." });
+
+    // sort: priority, then the order found
+    std::stable_sort (recs.begin(), recs.end(), [] (const Rec& a, const Rec& b) { return a.priority < b.priority; });
+
+    // ================= document =================
+    d.title1 ("RefDeck mix report");
+    {
+        std::string meta = opt.dateText.empty() ? "" : opt.dateText + ". ";
+        meta += "Mix analysed: " + time (mix.seconds) + " of audio. Compared with " + std::to_string (nRefs) + (nRefs == 1 ? " reference" : " references") + ". PSR target: " + f (opt.psrTarget, 0) + " dB.";
+        d.small (meta);
+    }
+
+    d.h1 ("Summary");
+    {
+        int high = 0, med = 0; for (auto& r : recs) { if (r.priority == 0) ++high; else if (r.priority == 1) ++med; }
+        std::string s;
+        if (recs.empty()) s = "Your mix lines up with " + refAvgName() + " on every measure RefDeck checks. Nothing needs changing to match it.";
+        else s = std::to_string (recs.size()) + (recs.size() == 1 ? " difference" : " differences") + " worth looking at (" + std::to_string (high) + " high, " + std::to_string (med) + " medium priority). "
+                 "The most important ones first:";
+        d.para (s);
+        for (size_t i = 0; i < std::min<size_t> (recs.size(), 5); ++i) d.bullet (recs[i].finding);
+        if (mix.seconds < 120.0)
+            d.small ("Only " + time (mix.seconds) + " of the mix was analysed. Results are more reliable when the whole song (or at least 2 minutes covering the drops and the quieter parts) has played.");
+    }
+
+    d.h1 ("Recommendations");
+    if (recs.empty()) d.para ("No changes needed.");
+    else
+    {
+        auto& t = d.table ({ "#", "Priority", "Area", "What we found", "What to do" }, { 0.35f, 0.8f, 0.9f, 3.0f, 4.2f });
+        for (size_t i = 0; i < recs.size(); ++i)
+        {
+            t.rows.push_back ({ std::to_string (i + 1), prioName (recs[i].priority), recs[i].area, recs[i].finding, recs[i].action });
+            t.rowStyle.push_back (recs[i].priority == 0 ? 3 : 0);
+        }
+    }
+    if (! matches.empty())
+    {
+        d.h2 ("Already matching");
+        for (auto& m : matches) d.bullet (m);
+    }
+
+    d.h1 ("Tracks compared");
+    {
+        auto& t = d.table ({ "Track", "Length", "Integrated (LUFS)", "True peak (dBTP)", "PLR (LU)", "PSR typical (dB)", "Loudness range (LU)", "Width >160 Hz", "Correlation" },
+                           { 2.6f, 0.8f, 1, 1, 0.8f, 1, 1, 0.9f, 0.9f });
+        auto row = [&] (const std::string& name, double len, const AudioProfile& p, int style)
+        {
+            t.rows.push_back ({ name, time (len), f (p.integrated), f (p.truePeak, 1, true), f (p.plr), f (p.psrMedian), f (std::max (0.0f, p.lra)), pct (p.widthHigh), f (p.corrAll, 2) });
+            t.rowStyle.push_back (style);
+        };
+        row (opt.mixName + " (analysed part)", mix.seconds, mix, 1);
+        for (auto& r : refs) row (r.name, r.lengthSec, r.profile, 0);
+        if (many)
+        {
+            t.rows.push_back ({ "Reference average", "", f (I.mean), f (TP.mean, 1, true), f (PLR.mean), f (PSR.mean), f (LRA.mean), pct (WH.mean), f (CA.mean, 2) });
+            t.rowStyle.push_back (2);
+        }
+    }
+
+    d.h1 ("Loudness and peaks");
+    d.para ("Integrated loudness is the level of the whole track as streaming services measure it. True peak is the highest level including the peaks between samples; "
+            "-1 dBTP leaves room for MP3/AAC conversion. PLR (peak to loudness ratio) is the gap between the two - lower means a louder, more limited master.");
+    {
+        auto& t = d.table ({ "Measure", opt.mixName, many ? "References (average)" : "Reference", "References (range)", "Difference" }, { 2.4f, 1, 1.2f, 1.3f, 1 });
+        auto row = [&] (const std::string& name, double m, const Stat& s, int dec = 1, bool sign = false)
+        { t.rows.push_back ({ name, f (m, dec, sign), f (s.mean, dec, sign), range (s, dec, sign, nRefs), f (m - s.mean, dec, true) }); t.rowStyle.push_back (0); };
+        row ("Integrated loudness (LUFS)", mix.integrated, I);
+        row ("True peak (dBTP)", mix.truePeak, TP, 1, true);
+        row ("PLR, peak to loudness (LU)", mix.plr, PLR);
+        const Stat STP = stat (refs, [] (const AudioProfile& p) { return (double) p.stP95; });
+        const Stat STL = stat (refs, [] (const AudioProfile& p) { return (double) p.stP10; });
+        row ("Loudest 5% of the song (short-term LUFS)", mix.stP95, STP);
+        row ("Quietest 10% (short-term LUFS)", mix.stP10, STL);
+        row ("Loudness range, LRA (LU)", std::max (0.0f, mix.lra), LRA);
+    }
+
+    d.h1 ("Dynamics");
+    d.para ("PSR (peak to short-term loudness) measures how far the hits stick out above the body of the sound over 3-second windows. "
+            "Around 12-14 dB suits a mix-down, 7-8 dB a loud master that keeps its punch, 5-6 dB a dense club master. "
+            "The typical value is the median over the song; the 10% and 90% values show how much it changes between sections.");
+    {
+        auto& t = d.table ({ "Measure", opt.mixName, many ? "References (average)" : "Reference", "References (range)", "Difference" }, { 2.4f, 1, 1.2f, 1.3f, 1 });
+        auto row = [&] (const std::string& name, double m, const Stat& s)
+        { t.rows.push_back ({ name, f (m), f (s.mean), range (s, 1, false, nRefs), f (m - s.mean, 1, true) }); t.rowStyle.push_back (0); };
+        row ("PSR typical (dB)", mix.psrMedian, PSR);
+        row ("PSR in the densest 10% (dB)", mix.psrP10, P10);
+        row ("PSR in the most open 10% (dB)", mix.psrP90, P90);
+        t.rows.push_back ({ "Time at or above the target (" + f (opt.psrTarget, 0) + " dB)", pct (mix.shareAtOrAbove (opt.psrTarget)), pct (ABV.mean),
+                            nRefs > 1 ? pct (ABV.lo) + " to " + pct (ABV.hi) : "-", f ((mix.shareAtOrAbove (opt.psrTarget) - ABV.mean) * 100.0, 0, true) + " pts" });
+        t.rowStyle.push_back (0);
+    }
+
+    d.h1 ("Tonal balance");
+    d.para ("Level of each octave relative to the track's integrated loudness - the same as comparing the spectra with both tracks matched to the same loudness. "
+            "A positive difference means your mix has more in that range. "
+            + std::string (many ? "Differences inside the references' own range are not flagged." : "Differences under 2.5 dB are not flagged."));
+    {
+        auto& t = d.table ({ "Octave", "Range", opt.mixName + " (dB)", many ? "References (avg)" : "Reference", "References (range)", "Difference", "Verdict" }, { 0.9f, 1.6f, 1, 1.1f, 1.3f, 0.9f, 1.4f });
+        for (auto& r : tonal)
+        {
+            std::string verdict = ! r.flag ? "matches" : r.diff > 0 ? (std::abs (r.diff) >= 4 ? "much too much" : "too much") : (std::abs (r.diff) >= 4 ? "much too little" : "too little");
+            t.rows.push_back ({ hz (r.centre), octaveInfo (r.centre).name, f (r.mix), f (r.mean), nRefs > 1 ? f (r.lo) + " to " + f (r.hi) : "-", f (r.diff, 1, true), verdict });
+            t.rowStyle.push_back (r.flag ? 3 : 0);
+        }
+    }
+
+    d.h1 ("Stereo width, phase and balance");
+    d.para ("Width is the share of each octave's energy that is side signal (left minus right): 0% is mono. "
+            "Correlation is +1 for mono-compatible material, around 0 for very wide material, and below 0 when left and right cancel each other (it disappears in mono). "
+            "'Lowest' is the correlation at the octave's worst 5% of moments.");
+    {
+        auto& t = d.table ({ "Octave", opt.mixName + " width", "Ref width", opt.mixName + " correlation (avg / lowest)", "Ref correlation (avg / lowest)", "Balance" }, { 0.9f, 1, 1, 1.6f, 1.6f, 1.3f });
+        for (size_t b = 0; b < mix.octaves.size(); ++b)
+        {
+            const auto& o = mix.octaves[b];
+            const Stat w = stat (refs, [b] (const AudioProfile& p) { return b < p.octaves.size() ? (double) p.octaves[b].width : 0.0; });
+            const Stat c = stat (refs, [b] (const AudioProfile& p) { return b < p.octaves.size() ? (double) p.octaves[b].corr : 1.0; });
+            const Stat cl = stat (refs, [b] (const AudioProfile& p) { return b < p.octaves.size() ? (double) p.octaves[b].corrLow : 1.0; });
+            const double bl = std::clamp ((double) o.balance, -0.99, 0.99);
+            const double lean = 10.0 * std::log10 ((1.0 + bl) / (1.0 - bl));
+            const std::string bal = std::abs (lean) < 0.3 ? "centre" : f (std::abs (lean)) + " dB " + (lean > 0 ? "right" : "left");
+            t.rows.push_back ({ hz (o.centre), pct (o.width), pct (w.mean), f (o.corr, 2) + " / " + f (o.corrLow, 2), f (c.mean, 2) + " / " + f (cl.mean, 2), bal });
+            t.rowStyle.push_back (o.corrLow < -0.1f && o.corrLow < cl.mean - 0.25 ? 3 : 0);
+        }
+        t.rows.push_back ({ "All", pct (mix.widthAll), pct (stat (refs, [] (const AudioProfile& p) { return (double) p.widthAll; }).mean),
+                            f (mix.corrAll, 2) + " / " + f (mix.corrLowAll, 2), f (CA.mean, 2) + " / " + f (CL.mean, 2), "" });
+        t.rowStyle.push_back (1);
+    }
+
+    d.h1 ("Detail: tonal balance in third-octaves");
+    {
+        auto& t = d.table ({ "Band", opt.mixName + " (dB)", many ? "References (avg)" : "Reference", "Difference" }, { 1, 1, 1, 1 });
+        for (size_t b = 0; b < mix.thirds.size(); ++b)
+        {
+            const Stat s = stat (refs, [b] (const AudioProfile& p) { return b < p.thirds.size() ? (double) p.thirds[b].relDb : -120.0; });
+            const double diff = mix.thirds[b].relDb - s.mean;
+            t.rows.push_back ({ hz (mix.thirds[b].centre), f (mix.thirds[b].relDb), f (s.mean), f (diff, 1, true) });
+            t.rowStyle.push_back (std::abs (diff) >= 4.0 ? 3 : 0);
+        }
+    }
+
+    d.h1 ("About these measurements");
+    d.small ("Loudness and true peak follow ITU-R BS.1770-4 / EBU R128 (4x oversampled true peak, gated integrated loudness, EBU Tech 3342 loudness range). "
+             "PSR is sampled every 100 ms from 3-second windows and gated like the loudness range, so silence and fade-outs don't count. "
+             "Spectrum, width, correlation and balance come from 8192-point FFTs with 50% overlap over everything analysed. "
+             "The mix is measured from what played through RefDeck before any match gain; references are measured from the whole file. "
+             "Recommendations are starting points: trust your ears, and re-check in RefDeck after each change.");
+    return d;
+}
+
+} // namespace refdeck

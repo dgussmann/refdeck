@@ -10,6 +10,7 @@
 #include "UI/PlaybackView.h"
 #include "UI/MissingFiles.h"
 #include "UI/AlignPanel.h"
+#include "UI/ReportView.h"
 
 class RefDeckEditor : public juce::AudioProcessorEditor,
                       public juce::FileDragAndDropTarget,
@@ -75,7 +76,7 @@ private:
     juce::ComboBox dynViewBox, psrTargetBox, loudTargetBox;
     juce::TextButton postFilterBtn { "Filtered" }, autoScaleBtn { "Auto scale" };
     juce::TextButton histIBtn { "I" }, histSBtn { "S" }, histMBtn { "M" };
-    int pageLayout[7] = { 2, 2, 2, 2, 2, 2, 2 };   // Single / Dual / Layered remembered per page
+    int pageLayout[8] = { 2, 2, 2, 2, 2, 2, 2, 2 };   // Single / Dual / Layered remembered per page
     bool latchedPause = false;
     void showLinesMenu();
     void showZoomMenu();
@@ -93,6 +94,8 @@ private:
     MeterPanel meters { proc };
     FilterBar filterBar { proc, analyserView };
     PlaybackView playbackView { proc };
+    ReportView reportView { proc };
+    int reportTick = 0;
     juce::TextButton loopBtn { "Loop" };
     CueButtons cueBtns { proc };
     // compact view extras
@@ -108,7 +111,7 @@ private:
     void customTarget();
 
     Page page = Page::Spectrum;
-    int pageStyle[7] = { 0, 2, 1, 4, 0, 0, 0 };   // graph style per page (indexed by Page)
+    int pageStyle[8] = { 0, 2, 1, 4, 0, 0, 0, 0 };   // graph style per page (indexed by Page)
     int uiSize = 1;
     bool compact = false, dragHover = false, loadingUi = false, showLogo = true;
     int lastNumTracks = -1, lastSelected = -2;

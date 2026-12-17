@@ -8,6 +8,7 @@
 #include "Dsp/Monitor.h"
 #include "Dsp/MusicalTime.h"
 #include "Dsp/Align.h"
+#include "ReportEngine.h"
 
 namespace ParamIDs
 {
@@ -224,6 +225,10 @@ public:
     static bool loadStreamPreference();
     std::atomic<bool> revertToAOnClose { false };
     juce::ValueTree uiState { "UI" };       // message-thread only
+
+    // ---- mix report: the mix is profiled while the host plays; references are profiled in the background ----
+    ReportEngine reportEngine;
+    TrackAudioPtr getTrackAudio (const RefTrackPtr& t) { std::lock_guard<std::mutex> lk (trackLock); return t != nullptr ? t->audio : nullptr; }
 
 
 private:

@@ -6,6 +6,7 @@
 #include "Dsp/Monitor.h"
 #include "Dsp/MusicalTime.h"
 #include "Dsp/Align.h"
+#include "Dsp/DocExport.h"
 #include <random>
 #include <cstdio>
 #include <vector>
@@ -254,6 +255,42 @@ int main()
         test (42, -1.0f, "align: polarity-inverted B found", true, src);
         test (0, 1.0f, "align: unrelated audio is not a match", false, other);
     }
+    {
+        // mix report profile: stereo measures, tonal level and the exporters
+        const double fs = 48000;
+        auto a = sine (fs, 1000.0, -12.0, 12.0);
+        std::vector<float> neg (a.size()), quiet (a.size());
+        for (size_t i = 0; i < a.size(); ++i) { neg[i] = -a[i]; quiet[i] = a[i] * 0.5f; }
+        AudioProfile mono, anti, left;
+        profileBuffer (a.data(), a.data(), (int64_t) a.size(), fs, mono, [] { return false; });
+        profileBuffer (a.data(), neg.data(), (int64_t) a.size(), fs, anti, [] { return false; });
+        profileBuffer (a.data(), quiet.data(), (int64_t) a.size(), fs, left, [] { return false; });
+        const auto& o1k = mono.octaves[5];
+        check (std::abs (o1k.centre - 1000.0) < 1.0 && o1k.width < 0.001f, "profile: mono 1 kHz has no side signal", o1k.width);
+        check (o1k.corr > 0.99f, "profile: mono correlation +1", o1k.corr);
+        check (anti.octaves[5].corr < -0.99f && anti.octaves[5].width > 0.99f, "profile: L = -R correlation -1", anti.octaves[5].corr);
+        const double leanDb = 10.0 * std::log10 ((1.0 + left.octaves[5].balance) / (1.0 - left.octaves[5].balance));
+        check (std::abs (leanDb + 6.02) < 0.2, "profile: R 6 dB lower leans left by 6 dB", leanDb);
+        check (std::abs (mono.integrated + 12.0f) < 0.2f, "profile: integrated of -12 dBFS sine", mono.integrated);
+        check (std::abs (mono.octaves[5].levelDb + 12.0f) < 1.0f, "profile: 1 kHz octave level (dB)", mono.octaves[5].levelDb);
+        check (mono.octaves[5].relDb > mono.octaves[2].relDb + 40.0f, "profile: other octaves far below the tone", mono.octaves[2].relDb);
+        check (std::abs (mono.psrMedian) < 0.5f, "profile: PSR of a steady sine (0 dB)", mono.psrMedian);
+
+        std::vector<NamedProfile> refs { { "Ref", anti, 12.0 } };
+        auto doc = buildReport (mono, refs, ReportOptions{});
+        bool phaseFound = false;   // the mix is mono and the reference out of phase: no phase warning for the mix
+        for (auto& b : doc.blocks) if (b.type == DocBlock::Table) for (auto& r : b.rows) if (r.size() > 2 && r[2] == "Phase") phaseFound = true;
+        check (! phaseFound && doc.blocks.size() > 10, "report: builds, no false phase warning", (double) doc.blocks.size());
+        refs[0].profile = mono;
+        auto doc2 = buildReport (anti, refs, ReportOptions{});
+        for (auto& b : doc2.blocks) if (b.type == DocBlock::Table) for (auto& r : b.rows) if (r.size() > 2 && r[2] == "Phase") phaseFound = true;
+        check (phaseFound, "report: out-of-phase mix gets a phase recommendation", phaseFound ? 1 : 0);
+        const auto pdf = documentToPdf (doc2);
+        check (pdf.rfind ("%PDF-1.4", 0) == 0 && pdf.find ("%%EOF") != std::string::npos, "pdf: header and trailer", (double) pdf.size());
+        const auto parts = documentToDocxParts (doc2);
+        check (parts.size() == 6 && parts[3].second.find ("<w:tbl>") != std::string::npos, "docx: document with tables", (double) parts.size());
+    }
+
     std::printf ("\n%s (%d failure%s)\n", failures ? "SELF-TEST FAILED" : "ALL TESTS PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

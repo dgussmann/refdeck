@@ -18,7 +18,8 @@ namespace
         { -18, "-18 LUFS" },
         { -23, "-23 LUFS  (EBU R128 broadcast)" },
         { -24, "-24 LUFS  (ATSC A/85 US broadcast)" } };
-    const Page kPageOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::StereoImage, Page::Correlation, Page::Dynamics, Page::Loudness };
+    const Page kPageOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::StereoImage, Page::Correlation, Page::Dynamics, Page::Loudness, Page::Report };
+    constexpr int kParamPages = 7;   // the Select page parameter covers the first seven (Report isn't automatable)
     const float kImgRanges[] = { 1.0f, 0.75f, 0.5f, 0.36f, 0.25f };
     const float kEnvHolds[] = { 0.5f, 1.0f, 2.0f, 5.0f, 10.0f };
     const double kZoomLo[] = { 20, 30, 50, 100, 200, 500, 1000 };
@@ -97,8 +98,8 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
         addAndMakeVisible (c);
 
     // ---- analysis header ----
-    const char* pageNames[] = { "Playback", "Spectrum", "Stereo", "Stereo Image", "Correlation", "Dynamics", "Loudness" };
-    for (int i = 0; i < 7; ++i)
+    const char* pageNames[] = { "Playback", "Spectrum", "Stereo", "Stereo Image", "Correlation", "Dynamics", "Loudness", "Report" };
+    for (int i = 0; i < 8; ++i)
     {
         auto* b = pageBtns.add (new juce::TextButton (pageNames[i]));
         b->setColour (juce::TextButton::buttonOnColourId, Theme::panelHi.brighter (0.35f));
@@ -111,6 +112,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     pageBtns[3]->setTooltip ("Where each frequency sits between left and right (line) and how wide it spreads (shape). Frequency runs bottom to top");
     pageBtns[4]->setTooltip ("Phase correlation per band: +1 mono-compatible, 0 wide, below 0 phase problems");
     pageBtns[5]->setTooltip ("Dynamics per band: peak-to-average level over the last 3 s");
+    pageBtns[7]->setTooltip ("Mix report: compares your mix with the references on every measure and recommends what to change. Save as PDF or Word");
 
     imgRangeBox.addItemList ({ "100%", "75%", "50%", "36%", "25%" }, 1);
     imgRangeBox.setTooltip ("Range (horizontal zoom): a smaller range magnifies small left/right differences");
@@ -244,6 +246,8 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &trackList, &waveform, &meters, &filterBar, &loopBtn, &cueBtns })
         addAndMakeVisible (c);
     addChildComponent (playbackView);
+    addChildComponent (reportView);
+    reportView.getPsrTarget = [this] { return kPsrTargets[juce::jmax (0, psrTargetBox.getSelectedItemIndex())]; };
     playbackView.onFilterHold = [this] { filterBar.setHold (true); };
     matchInfo.toFront (false);
     loopBtn.setClickingTogglesState (true);
@@ -437,6 +441,8 @@ void RefDeckEditor::resized()
     // the Playback page takes the graph, options row and waveform strip
     const int top = pageBtns[0]->getBottom() + 4;
     playbackView.setBounds (r.getX(), top, r.getWidth(), bottomStrip.getBottom() - top);
+    reportView.setBounds (r.getX(), top, r.getWidth(), bottomStrip.getBottom() - top);
+    reportView.setScale (juce::jlimit (0.9f, 1.25f, scale));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -455,7 +461,9 @@ void RefDeckEditor::timerCallback()
     }
     if (! compact)
     {
-        if (page == Page::Playback) playbackView.tick(); else if (paused) analyserView.repaint();
+        if (page == Page::Playback) playbackView.tick();
+        else if (page == Page::Report) { if (++reportTick % 8 == 0) reportView.tick(); }
+        else if (paused) analyserView.repaint();
         meters.tick();
         waveform.tick();
         cueBtns.repaint();
@@ -468,7 +476,7 @@ void RefDeckEditor::timerCallback()
     // host automation of the page, window size, compact view and filter zoom lock
     {
         const int pg = (int) proc.apvts.getRawParameterValue (ParamIDs::pageSelect)->load();
-        if (pg != lastPageParam && pg >= 0 && pg < (int) std::size (kPageOrder)) { lastPageParam = pg; if (kPageOrder[pg] != page) { setPage (kPageOrder[pg]); saveUiState(); } }
+        if (pg != lastPageParam && pg >= 0 && pg < kParamPages) { lastPageParam = pg; if (kPageOrder[pg] != page) { setPage (kPageOrder[pg]); saveUiState(); } }
         const int cp = proc.apvts.getRawParameterValue (ParamIDs::compactMode)->load() > 0.5f ? 1 : 0;
         if (cp != lastCompactParam) { lastCompactParam = cp; if ((cp == 1) != compact) setCompact (cp == 1); }
         const int sz = (int) proc.apvts.getRawParameterValue (ParamIDs::uiSize)->load();
@@ -589,7 +597,7 @@ void RefDeckEditor::updateModeControls()
 void RefDeckEditor::setPage (Page p)
 {
     page = p;
-    for (int i = 0; i < (int) std::size (kPageOrder); ++i)
+    for (int i = 0; i < kParamPages; ++i)
         if (kPageOrder[i] == p && i != lastPageParam) { lastPageParam = i; setParamPlain (proc.apvts, ParamIDs::pageSelect, (float) i); }
     analyserView.page = p;
     for (int i = 0; i < pageBtns.size(); ++i) pageBtns[i]->setToggleState (kPageOrder[i] == p, juce::dontSendNotification);
@@ -599,8 +607,9 @@ void RefDeckEditor::setPage (Page p)
     const bool hist = corr && analyserView.corrHistory;
     const bool spec = p == Page::Spectrum, loud = p == Page::Loudness;
     const bool dyn = p == Page::Dynamics, psrView = dyn && ! analyserView.dynBands;
-    const bool freqPage = ! loud && ! pb && ! psrView && ! hist;   // pages with a frequency axis
-    const bool full = ! compact;
+    const bool rep = p == Page::Report;
+    const bool freqPage = ! loud && ! pb && ! psrView && ! hist && ! rep;   // pages with a frequency axis
+    const bool full = ! compact && ! rep;
     styleBox.setVisible (freqPage && full);
     layoutBox.setVisible (! loud && ! pb && full);
     linesBtn.setVisible (spec && full);
@@ -626,8 +635,10 @@ void RefDeckEditor::setPage (Page p)
     analyserView.layout = (Layout) pageLayout[(int) p];
     zoomBtn.setButtonText (analyserView.zoomLink ? "Zoom: filter" : (std::abs (analyserView.zoomLoHz - 20.0) < 1 && std::abs (analyserView.zoomHiHz - 20000.0) < 1 ? "Zoom" : "Zoom *"));
     for (auto* c : std::initializer_list<juce::Component*> { &analyserView, &waveform, &loopBtn, &cueBtns, &showABtn, &showBBtn })
-        c->setVisible (! pb && ! compact);
+        c->setVisible (! pb && ! rep && ! compact);
     playbackView.setVisible (pb && ! compact);
+    reportView.setVisible (rep && ! compact);
+    if (rep) reportView.tick();
     if (freqPage)
     {
         styleBox.setSelectedItemIndex (pageStyle[(int) p], juce::dontSendNotification);
@@ -871,7 +882,7 @@ void RefDeckEditor::loadUiState()
     showBBtn.setToggleState (u.getProperty ("showB", true), juce::sendNotificationSync);
     uiSize = juce::jlimit (0, 3, (int) u.getProperty ("uiSize", 1));
     compact = u.getProperty ("compact", false);
-    setPage ((Page) juce::jlimit (0, 6, (int) u.getProperty ("page", 0)));
+    setPage ((Page) juce::jlimit (0, 7, (int) u.getProperty ("page", 0)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

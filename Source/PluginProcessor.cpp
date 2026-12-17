@@ -44,6 +44,10 @@ RefDeckProcessor::RefDeckProcessor()
             if (f.getLastModificationTime() < juce::Time::getCurrentTime() - juce::RelativeTime::hours (6)) f.deleteFile();
     }
     prefetcher.startThread (juce::Thread::Priority::normal);
+    reportEngine.getTracks = [this] { return getTracksSnapshot(); };
+    reportEngine.getAudio = [this] (const RefTrackPtr& t) { return getTrackAudio (t); };
+    reportEngine.getSampleRate = [this] { return currentRate.load(); };
+    reportEngine.startThread (juce::Thread::Priority::low);
     applyUserDefaults();  // your saved defaults; a recalled session overrides them in setStateInformation
     startTimer (700); // a new instance with no session state may load the default reference set
 
@@ -55,6 +59,7 @@ RefDeckProcessor::RefDeckProcessor()
 
 RefDeckProcessor::~RefDeckProcessor()
 {
+    reportEngine.stopThread (4000);
     stopTimer();
     cancelPendingUpdate();
     for (auto id : { ParamIDs::playMode, ParamIDs::refSelect, ParamIDs::matchSelectedTrig, ParamIDs::matchAllTrig,
@@ -244,6 +249,9 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     float* aR = aBuf.getWritePointer (1);
     juce::FloatVectorOperations::copy (aL, L, n);
     juce::FloatVectorOperations::copy (aR, R, n);
+    // mix report: the mix as it arrives (before match gain), while the song plays
+    if (playing && reportEngine.captureEnabled.load (std::memory_order_relaxed))
+        reportEngine.capture.push (aL, aR, n, timeValid ? (double) hostSamples / sr : -1.0);
 
     // ---- B (reference) ----
     refBuf.clear (0, n);
