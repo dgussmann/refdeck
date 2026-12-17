@@ -285,6 +285,30 @@ int main()
         auto doc2 = buildReport (anti, refs, ReportOptions{});
         for (auto& b : doc2.blocks) if (b.type == DocBlock::Table) for (auto& r : b.rows) if (r.size() > 2 && r[2] == "Phase") phaseFound = true;
         check (phaseFound, "report: out-of-phase mix gets a phase recommendation", phaseFound ? 1 : 0);
+        {
+            // location: 120 BPM 4/4 (2 s bars). 80 Hz bass, out of phase only in bars 5-8 (8-16 s); song starts at 0.
+            const double len = 24.0;
+            auto bass = sine (fs, 80.0, -10.0, len);
+            std::vector<float> R2 (bass);
+            for (size_t i = (size_t) (8.0 * fs); i < (size_t) (16.0 * fs); ++i) R2[i] = -bass[i];
+            ProfileBuilder pb; pb.prepare (fs, true);
+            for (size_t i = 0; i < bass.size(); i += 512)
+            {
+                const int n = (int) std::min<size_t> (512, bass.size() - i);
+                pb.process (bass.data() + i, R2.data() + i, n, (double) i / fs);
+            }
+            const auto mixP = pb.finish();
+            auto refP = mixP; std::vector<float> m (bass);
+            profileBuffer (bass.data(), m.data(), (int64_t) bass.size(), fs, refP, [] { return false; });
+            std::vector<NamedProfile> rr { { "Ref", refP, len } };
+            ReportOptions o; o.bpm = 120; o.timeSigNum = 4; o.timeSigDen = 4;
+            auto d3 = buildReport (mixP, rr, o);
+            std::string bars;
+            for (auto& b : d3.blocks) if (b.type == DocBlock::Table && b.header.size() == 3 && b.header[1] == "Bars")
+                for (auto& r : b.rows) if (r[0] == "Out of phase around 62 Hz") bars = r[1];
+            std::printf ("    (phase located at: %s)\n", bars.c_str());
+            check (bars == "bars 5-8", "report: out-of-phase bars located (5-8)", bars.empty() ? 0 : 1);
+        }
         const auto pdf = documentToPdf (doc2);
         check (pdf.rfind ("%PDF-1.4", 0) == 0 && pdf.find ("%%EOF") != std::string::npos, "pdf: header and trailer", (double) pdf.size());
         const auto parts = documentToDocxParts (doc2);

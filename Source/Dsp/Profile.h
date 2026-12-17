@@ -32,7 +32,19 @@ struct BandProfile
     float balance = 0.0f;      // -1 left .. +1 right (power)
 };
 
-struct Moment { double startSec = 0, endSec = 0; bool hostTime = false; std::string what; };
+// Measurements over time (mix only), so the report can say where in the song something happens.
+// Times are song positions in seconds when the host reported them, otherwise seconds into the analysis.
+struct TimeSeries
+{
+    bool hostTime = false;
+    double frameHop = 0.0;                         // seconds between spectrum frames
+    std::vector<double> frameTime;                 // per spectrum frame
+    std::vector<std::vector<float>> octCorr, octEnergy, octWidth, octBal;   // [octave][frame]
+    std::vector<float> lowWidth, lowEnergy;        // below 160 Hz, per frame
+    std::vector<double> psrTime; std::vector<float> psr;   // gated PSR samples (every 100 ms), time = centre of the 3 s window
+    std::vector<double> peakTime; std::vector<float> peakDb;   // 100 ms blocks whose true peak reached -1.5 dBTP or more
+    bool empty() const { return frameTime.empty() && psrTime.empty(); }
+};
 
 struct AudioProfile
 {
@@ -49,7 +61,7 @@ struct AudioProfile
     float widthAll = 0.0f, widthLow = 0.0f, widthHigh = 0.0f;  // side share: 20 Hz-20 kHz, <160 Hz, >=160 Hz
     float corrAll = 1.0f, corrLowAll = 1.0f;                   // full band: energy weighted, 5th percentile
     float balanceAll = 0.0f;
-    std::vector<Moment> phaseMoments;   // where the low end went out of phase (mix only, when times are known)
+    TimeSeries series;             // mix only (empty for references)
     bool valid() const { return integrated > -99.0f && seconds > 1.0; }
 
     float shareAtOrAbove (float target) const
@@ -114,7 +126,7 @@ public:
         moments = trackMoments;
         meter.prepare (fs, 4.0 * 3600.0);
         subLen = std::max (1, (int) std::lround (fs * 0.1));
-        subL.assign ((size_t) subLen, 0.0f); subR.assign ((size_t) subLen, 0.0f); subFill = 0; subBlocks = 0;
+        subL.assign ((size_t) subLen, 0.0f); subR.assign ((size_t) subLen, 0.0f); subFill = 0; subBlocks = 0; subStart = -1.0; anyHostTime = false;
         fftN = 1 << kFftOrder;
         fft = std::make_unique<SimpleFft> (kFftOrder);
         window.resize ((size_t) fftN);
@@ -126,7 +138,7 @@ public:
         allBand = Acc ({ Band { 20.0, 20000.0, 632.0 } }, fs, fftN);
         lowBand = Acc ({ Band { 20.0, 160.0, 57.0 } }, fs, fftN);
         highBand = Acc ({ Band { 160.0, 20000.0, 1789.0 } }, fs, fftN);
-        st.clear(); psr.clear(); activeBlocks = 0; samplePeak = 0.0f; lowFrames.clear();
+        st.clear(); psr.clear(); stTime.clear(); frameTimes.clear(); peakT.clear(); peakV.clear(); activeBlocks = 0; samplePeak = 0.0f; frameIndex = 0;
     }
 
     double getSampleRate() const { return fs; }
@@ -139,6 +151,7 @@ public:
         {
             const float l = L[i], r = R ? R[i] : L[i];
             samplePeak = std::max (samplePeak, std::max (std::abs (l), std::abs (r)));
+            if (subFill == 0) { subStart = hostSec >= 0 ? hostSec + i / fs : subBlocks * 0.1; if (hostSec >= 0) anyHostTime = true; }
             subL[(size_t) subFill] = l; subR[(size_t) subFill] = r;
             if (++subFill == subLen) finishSubBlock();
             ringL[(size_t) ringPos] = l; ringR[(size_t) ringPos] = r;
@@ -161,14 +174,14 @@ public:
         p.plr = p.integrated > -99.0f && p.truePeak > -99.0f ? p.truePeak - p.integrated : 0.0f;
 
         // PSR / short-term loudness: gated like the loudness range (absolute -70, relative -20 LU)
-        std::vector<float> psrG, stG;
+        std::vector<float> psrG, stG; std::vector<double> tG;
         if (! st.empty())
         {
             double sum = 0; size_t k = 0;
             for (float v : st) if (v > -70.0f) { sum += std::pow (10.0, v / 10.0); ++k; }
             const float rel = k ? (float) (10.0 * std::log10 (sum / (double) k)) - 20.0f : -70.0f;
             for (size_t i = 0; i < st.size(); ++i)
-                if (st[i] > -70.0f && st[i] > rel) { psrG.push_back (psr[i]); stG.push_back (st[i]); }
+                if (st[i] > -70.0f && st[i] > rel) { psrG.push_back (psr[i]); stG.push_back (st[i]); tG.push_back (stTime[i]); }
         }
         if (! psrG.empty())
         {
@@ -184,7 +197,17 @@ public:
         p.widthAll = a[0].width; p.corrAll = a[0].corr; p.corrLowAll = a[0].corrLow; p.balanceAll = a[0].balance;
         p.widthLow = lo[0].width; p.widthHigh = hi[0].width;
 
-        if (moments) p.phaseMoments = clusterMoments();
+        if (moments)
+        {
+            auto& ts = p.series;
+            ts.hostTime = anyHostTime;
+            ts.frameHop = (fftN / 2) / fs;
+            ts.frameTime = frameTimes;
+            ts.octCorr = oct.frameCorr; ts.octEnergy = oct.frameEnergy; ts.octWidth = oct.frameWidth; ts.octBal = oct.frameBal;
+            ts.lowWidth = lowBand.frameWidth[0]; ts.lowEnergy = lowBand.frameEnergy[0];
+            ts.psrTime = tG; ts.psr = psrG;
+            ts.peakTime = peakT; ts.peakDb = peakV;
+        }
         return p;
     }
 
@@ -195,7 +218,7 @@ private:
         std::vector<Band> bands;
         std::vector<BinRange> bins;
         std::vector<double> mid, side, l, r, x;
-        std::vector<std::vector<float>> frameCorr, frameEnergy;
+        std::vector<std::vector<float>> frameCorr, frameEnergy, frameWidth, frameBal;
         long long frames = 0;
         static constexpr size_t kMaxFrames = 40000;
         Acc() = default;
@@ -204,7 +227,7 @@ private:
             bins = mapBandsToBins (bands, fs / n, n / 2);
             const size_t nb = bands.size();
             mid.assign (nb, 0); side.assign (nb, 0); l.assign (nb, 0); r.assign (nb, 0); x.assign (nb, 0);
-            frameCorr.assign (nb, {}); frameEnergy.assign (nb, {});
+            frameCorr.assign (nb, {}); frameEnergy.assign (nb, {}); frameWidth.assign (nb, {}); frameBal.assign (nb, {});
         }
         void add (const BinFrame& f)
         {
@@ -219,6 +242,8 @@ private:
                 if (frameEnergy[b].size() >= kMaxFrames) continue;   // about an hour; enough for the percentiles
                 frameEnergy[b].push_back ((float) e);
                 frameCorr[b].push_back (sl > 1e-20 && sr > 1e-20 ? (float) std::clamp (sx / std::sqrt (sl * sr), -1.0, 1.0) : 1.0f);
+                frameWidth[b].push_back ((sm + ss) > 1e-20 ? (float) (ss / (sm + ss)) : 0.0f);
+                frameBal[b].push_back (e > 1e-20 ? (float) std::clamp ((sr - sl) / e, -1.0, 1.0) : 0.0f);
             }
         }
         std::vector<BandProfile> result (float integrated) const
@@ -269,10 +294,13 @@ private:
         ++subBlocks;
         const float m = meter.momentary.load();
         if (m > -70.0f) ++activeBlocks;
+        const float tpNow = meter.truePeakNow.load();
+        if (moments && tpNow >= -1.5f && peakT.size() < 200000) { peakT.push_back (subStart); peakV.push_back (tpNow); }
         if (subBlocks >= 30)   // a full 3 s short-term window
         {
             const float s = meter.shortTerm.load();
             st.push_back (s);
+            stTime.push_back (subStart + 0.1 - 1.5);   // centre of the 3 s window that ends with this block
             psr.push_back (meter.shortTermPeak.load() - s);
         }
     }
@@ -311,38 +339,13 @@ private:
             frame.side[(size_t) k] = (float) ((sr * sr + si * si) * norm);
         }
         oct.add (frame); third.add (frame); allBand.add (frame); lowBand.add (frame); highBand.add (frame);
-        if (moments && lowFrames.size() < Acc::kMaxFrames && ! lowBand.frameCorr[0].empty())
+        if (moments && frameTimes.size() < Acc::kMaxFrames)
         {
-            const int centreIdx = (ringPos + fftN / 2) % fftN;
-            const auto& lb = lowBand;
-            const size_t last = lb.frameCorr[0].size() - 1;
-            lowFrames.push_back ({ ringTime[(size_t) centreIdx], lb.frameCorr[0][last], lb.frameEnergy[0][last], frameIndex });
+            const double t = ringTime[(size_t) ((ringPos + fftN / 2) % fftN)];
+            frameTimes.push_back (t >= 0 ? t : frameIndex * (fftN / 2) / fs);
         }
         ++frameIndex;
     }
-
-    std::vector<Moment> clusterMoments() const
-    {
-        std::vector<Moment> out;
-        if (lowFrames.empty() || lowBand.frames == 0) return out;
-        const double meanE = (lowBand.l[0] + lowBand.r[0]) / (double) lowBand.frames;
-        const double hop = (fftN / 2) / fs;
-        std::vector<std::pair<double, bool>> hits;   // time, host time known
-        for (auto& f : lowFrames)
-            if (f.corr < -0.1f && f.energy > meanE * 0.1)
-                hits.push_back (f.hostSec >= 0 ? std::make_pair (f.hostSec, true) : std::make_pair (f.index * hop, false));
-        std::sort (hits.begin(), hits.end());
-        for (auto& h : hits)
-        {
-            if (! out.empty() && out.back().hostTime == h.second && h.first - out.back().endSec <= 1.0)
-                out.back().endSec = h.first + hop;
-            else
-                out.push_back ({ h.first, h.first + hop, h.second, "low end below 160 Hz out of phase" });
-        }
-        return out;
-    }
-
-    struct LowFrame { double hostSec; float corr, energy; long long index; };
 
     double fs = 48000.0;
     bool moments = false;
@@ -357,7 +360,10 @@ private:
     std::vector<float> ringL, ringR;
     BinFrame frame;
     Acc oct, third, allBand, lowBand, highBand;
-    std::vector<LowFrame> lowFrames;
+    std::vector<double> stTime, frameTimes, peakT;
+    std::vector<float> peakV;
+    double subStart = -1.0;
+    bool anyHostTime = false;
 };
 
 // Profile of a whole stereo buffer (reference tracks). `cancel` is polled between chunks.

@@ -116,6 +116,67 @@ namespace reportdetail
     }
 
     struct Rec { int priority; std::string area, finding, action; };   // priority 0 high .. 2 low
+
+    // Turns the moments where something was measured into "bars 17-24, 49 and 81-88" (or times when the
+    // song position / tempo isn't known). Moments closer than a bar are joined; short blips are dropped.
+    struct Where { std::string bars, times; size_t ranges = 0; bool empty() const { return ranges == 0; } };
+    struct Locator
+    {
+        bool host = false; double bpm = 0; int num = 4, den = 4;
+        bool useBars() const { return host && bpm > 0; }
+        double barSec() const { return 60.0 / bpm * std::max (1, num) * 4.0 / std::max (1, den); }
+        int bar (double t) const { return secondsToBarsBeats (t, bpm, num, den).bar; }
+
+        Where describe (std::vector<double> t, double hop, size_t minHits, size_t maxShown = 8) const
+        {
+            Where w;
+            if (t.empty()) return w;
+            std::sort (t.begin(), t.end());
+            const double gap = std::max (2.0 * hop, useBars() ? barSec() : 2.0);
+            struct R { double a, b, last; size_t hits; };
+            std::vector<R> rs;
+            for (double x : t)
+            {
+                if (! rs.empty() && x - rs.back().last <= gap) { rs.back().b = std::max (rs.back().b, x + hop); rs.back().last = x; ++rs.back().hits; }
+                else rs.push_back ({ x, x + hop, x, 1 });
+            }
+            rs.erase (std::remove_if (rs.begin(), rs.end(), [minHits] (const R& r) { return r.hits < minHits; }), rs.end());
+            w.ranges = rs.size();
+            if (rs.empty()) return w;
+            std::vector<std::string> barParts, timeParts;
+            int lastBar = -1;
+            for (auto& r : rs)
+            {
+                std::string tp = time (r.a);
+                if (r.b - r.a >= 1.5) tp += "-" + time (r.b);
+                timeParts.push_back (tp);
+                if (useBars())
+                {
+                    const int b1 = std::max (bar (r.a), lastBar + 1), b2 = bar (r.last);
+                    if (b2 < b1) continue;
+                    barParts.push_back (b1 == b2 ? std::to_string (b1) : std::to_string (b1) + "-" + std::to_string (b2));
+                    lastBar = b2;
+                }
+            }
+            auto join = [maxShown] (const std::vector<std::string>& v)
+            {
+                std::string out;
+                const size_t n = std::min (v.size(), maxShown);
+                for (size_t i = 0; i < n; ++i) out += (i == 0 ? "" : (i + 1 == n && v.size() <= maxShown) ? " and " : ", ") + v[i];
+                if (v.size() > maxShown) out += " and " + std::to_string (v.size() - maxShown) + " more places";
+                return out;
+            };
+            w.times = join (timeParts) + (host ? "" : " (time into the analysis)");
+            if (useBars() && ! barParts.empty())
+            {
+                const bool one = barParts.size() == 1 && barParts[0].find ('-') == std::string::npos;
+                w.bars = (one ? "bar " : "bars ") + join (barParts);
+            }
+            return w;
+        }
+        // the phrase used in findings: "at bars 17-24 and 49" / "at 0:32-0:45"
+        static std::string at (const Where& w) { return w.empty() ? std::string() : "at " + (w.bars.empty() ? w.times : w.bars); }
+    };
     inline const char* prioName (int p) { return p == 0 ? "High" : p == 1 ? "Medium" : "Low"; }
 }
 
@@ -129,6 +190,32 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     const bool many = nRefs > 1;
     std::vector<Rec> recs;
     std::vector<std::string> matches;   // what already lines up
+    struct LocRow { std::string issue; Where where; };
+    std::vector<LocRow> located;        // location-specific findings for the "Where in the song" table
+    const auto& ts = mix.series;
+    Locator loc; loc.host = ts.hostTime; loc.bpm = opt.bpm; loc.num = opt.timeSigNum; loc.den = opt.timeSigDen;
+    auto meanOf = [] (const std::vector<float>& v) { double a = 0; for (float x : v) a += x; return v.empty() ? 0.0 : a / (double) v.size(); };
+    // frames of one octave that pass a test while the octave is active (within 10 dB of its average energy)
+    auto octFrames = [&] (size_t b, auto test)
+    {
+        std::vector<double> t;
+        if (b >= ts.octEnergy.size()) return t;
+        const double meanE = meanOf (ts.octEnergy[b]);
+        const size_t n = std::min (ts.frameTime.size(), ts.octEnergy[b].size());
+        for (size_t k = 0; k < n; ++k)
+        {
+            double total = 0;   // the band must carry a real share of that moment (not just leakage from its neighbours)
+            for (auto& e : ts.octEnergy) if (k < e.size()) total += e[k];
+            if (ts.octEnergy[b][k] > meanE * 0.1 && ts.octEnergy[b][k] > total * 0.01 && test (k)) t.push_back (ts.frameTime[k]);
+        }
+        return t;
+    };
+    auto addWhere = [&] (Rec& r, const std::string& issue, const Where& w, const std::string& verb = "Heard")
+    {
+        if (w.empty()) return;
+        r.finding += " " + verb + " " + Locator::at (w) + ".";
+        located.push_back ({ issue, w });
+    };
 
     auto refAvgName = [&] { return many ? std::string ("the references") : std::string ("the reference"); };
     auto refPoss = [&] { return many ? std::string ("the references'") : std::string ("the reference's"); };
@@ -178,20 +265,33 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     {
         std::string act = "Set the master limiter to True Peak mode with the ceiling at -1.0 dB (or lower), so peaks between samples don't distort after MP3/AAC conversion.";
         if (TP.hi > 0.0) act += " Some references peak above 0 dBTP; that is common for club masters but isn't worth copying.";
-        recs.push_back ({ mix.truePeak > 0.0f ? 0 : 1, "Peaks", "Your mix's true peak reaches " + f (mix.truePeak, 1, true) + " dBTP, above the usual -1 dBTP safety margin.", act });
+        Rec r { mix.truePeak > 0.0f ? 0 : 1, "Peaks", "Your mix's true peak reaches " + f (mix.truePeak, 1, true) + " dBTP, above the usual -1 dBTP safety margin.", act };
+        std::vector<double> t;
+        for (size_t k = 0; k < ts.peakTime.size(); ++k) if (ts.peakDb[k] > -1.0f) t.push_back (ts.peakTime[k]);
+        addWhere (r, "True peak above -1 dBTP", loc.describe (t, 0.1, 1), "Peaks go over");
+        recs.push_back (r);
     }
     else matches.push_back ("True peak: " + f (mix.truePeak) + " dBTP, inside the -1 dBTP safety margin.");
 
     // ---- density (PSR) ----
     const double dPsr = mix.psrMedian - PSR.mean;
+    auto psrWhere = [&] (auto test) { std::vector<double> t; for (size_t k = 0; k < ts.psr.size(); ++k) if (test (ts.psr[k])) t.push_back (ts.psrTime[k]); return loc.describe (t, 0.1, 5); };
     if (dPsr >= 1.0)
+    {
         recs.push_back ({ dPsr >= 2.0 ? 0 : 1, "Dynamics",
             "Your mix is less dense: its typical PSR is " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ", so its hits stick out " + f (dPsr) + " dB further above the body of the sound.",
             "Bring the peaks closer to the body: 1-2 dB of clipping or saturation on the drum bus, gentle glue compression on the master (2:1, slow attack, 1-3 dB of gain reduction), then a little more limiter. Re-check until the typical PSR is near " + f (PSR.mean) + " dB." });
+        const float thr = (float) std::max (P90.mean, PSR.mean + 2.0);
+        addWhere (recs.back(), "Least dense: PSR above " + f (thr) + " dB", psrWhere ([thr] (float v) { return v > thr; }), "Most noticeable");
+    }
     else if (dPsr <= -1.0)
+    {
         recs.push_back ({ dPsr <= -2.0 ? 0 : 1, "Dynamics",
             "Your mix is more squashed: typical PSR " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ".",
             "Back off the processing that flattens the peaks: lower the limiter input or the drum clipper by about " + f (-dPsr) + " dB, or raise the bus compressor's threshold. The kick and snare should snap again." });
+        const float thr = (float) std::min (P10.mean, PSR.mean - 2.0);
+        addWhere (recs.back(), "Most squashed: PSR below " + f (thr) + " dB", psrWhere ([thr] (float v) { return v < thr; }), "Most squashed");
+    }
     else matches.push_back ("Density (PSR): typical " + f (mix.psrMedian) + " dB vs " + f (PSR.mean) + " dB.");
 
     // ---- contrast within the song ----
@@ -200,8 +300,14 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
         recs.push_back ({ 2, "Dynamics", "Your mix's density hardly changes through the song (PSR spread " + f (spreadMix) + " dB vs " + f (spreadRef) + " dB): accents and fills are being flattened.",
             "Let phrase starts and impacts through: a slower attack on the bus compressor, less clipping on crashes and impacts, or 1-2 dB more level on the hits that start each section." });
     else if (spreadMix > spreadRef + 3.0)
+    {
         recs.push_back ({ 2, "Dynamics", "Your mix's density varies a lot more than " + refPoss() + " (PSR spread " + f (spreadMix) + " dB vs " + f (spreadRef) + " dB).",
             "Find the moments where your PSR jumps (Dynamics page, PSR view) - usually a hit that is much louder than the rest, or a section with much less going on - and even them out." });
+        const float hi = (float) (P90.mean + 2.0), lo = (float) (P10.mean - 2.0);
+        addWhere (recs.back(), "PSR jumps above " + f (hi) + " dB", psrWhere ([hi] (float v) { return v > hi; }), "Jumps up");
+        const auto w = psrWhere ([lo] (float v) { return v < lo; });
+        if (! w.empty()) { recs.back().finding += " Drops " + Locator::at (w) + "."; located.push_back ({ "PSR drops below " + f (lo) + " dB", w }); }
+    }
 
     const double dLra = std::max (0.0f, mix.lra) - LRA.mean;
     if (dLra <= -2.0)
@@ -263,11 +369,19 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
 
     // ---------------- stereo ----------------
     if (mix.widthLow > 0.05f && mix.widthLow > WL.mean + 0.03)
+    {
         recs.push_back ({ mix.widthLow > 0.12f ? 0 : 1, "Stereo", "Your low end (below 160 Hz) is wider than " + refPoss() + ": " + pct (mix.widthLow) + " side signal vs " + pct (WL.mean) + ".",
             "Make the bass mono: Utility with Bass Mono at 120-160 Hz on the master, and narrow (Width 0%) the sub, 808 and any widened bass layers at the source. Stereo bass loses power on club systems and in mono." });
+        std::vector<double> t;
+        const double meanE = meanOf (ts.lowEnergy);
+        const float thr = (float) std::max (0.15, WL.mean + 0.1);
+        for (size_t k = 0; k < std::min (ts.lowWidth.size(), ts.frameTime.size()); ++k)
+            if (ts.lowEnergy[k] > meanE * 0.1 && ts.lowWidth[k] > thr) t.push_back (ts.frameTime[k]);
+        addWhere (recs.back(), "Stereo bass (over " + pct (thr) + " side below 160 Hz)", loc.describe (t, ts.frameHop, 3), "Widest");
+    }
     {
         // phase per octave: bands whose quietest-moment correlation goes clearly negative where the references' doesn't
-        std::vector<std::string> bad;
+        std::vector<std::string> bad, wheres;
         bool lowBad = false;
         for (size_t b = 0; b < mix.octaves.size(); ++b)
         {
@@ -276,6 +390,12 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
             {
                 bad.push_back (hz (mix.octaves[b].centre) + " (" + f (mix.octaves[b].corrLow, 2, true) + ", " + pct (mix.octaves[b].corrNegShare) + " of the time below 0)");
                 if (mix.octaves[b].centre < 180) lowBad = true;
+                const auto w = loc.describe (octFrames (b, [&] (size_t k) { return ts.octCorr[b][k] < -0.1f; }), ts.frameHop, 2);
+                if (! w.empty())
+                {
+                    wheres.push_back (hz (mix.octaves[b].centre) + " " + Locator::at (w));
+                    located.push_back ({ "Out of phase around " + hz (mix.octaves[b].centre), w });
+                }
             }
         }
         if (! bad.empty())
@@ -284,26 +404,15 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
             std::string act = lowBad ? "Below about 160 Hz this cancels in mono and on club systems: put Bass Mono (Utility, 120-160 Hz) on the master and remove chorus, phasers, wideners or Haas delays from the bass and sub tracks. "
                                      : "";
             act += "Above that, find the widest layers (Stereo page) and reduce their width or chorus; check with Monitor set to Mono that nothing important disappears.";
-            if (! mix.phaseMoments.empty())
+            std::string whereTxt;
+            if (! wheres.empty())
             {
-                std::string when;
-                const size_t shown = std::min<size_t> (mix.phaseMoments.size(), 8);
-                for (size_t i = 0; i < shown; ++i)
-                {
-                    const auto& m = mix.phaseMoments[i];
-                    std::string w = time (m.startSec);
-                    if (m.endSec - m.startSec > 1.5) w += "-" + time (m.endSec);
-                    if (m.hostTime && opt.bpm > 0)
-                    {
-                        const auto bb = secondsToBarsBeats (m.startSec, opt.bpm, opt.timeSigNum, opt.timeSigDen);
-                        w += " (bar " + std::to_string (bb.bar) + ")";
-                    }
-                    when += (i ? ", " : "") + w;
-                }
-                if (mix.phaseMoments.size() > shown) when += " and " + std::to_string (mix.phaseMoments.size() - shown) + " more";
-                act += " The low end went out of phase at " + when + (mix.phaseMoments[0].hostTime ? " (song position)" : " (time into the analysis)") + ".";
+                whereTxt = " Observed";
+                for (size_t i = 0; i < wheres.size(); ++i) whereTxt += (i ? ";" : "") + std::string (" ") + wheres[i];
+                whereTxt += ".";
+                act += " Loop those bars and solo or mute the tracks playing there to find the culprit.";
             }
-            recs.push_back ({ lowBad ? 0 : 1, "Phase", "Parts of your mix go out of phase (correlation at its lowest moments): " + list + ".", act });
+            recs.push_back ({ lowBad ? 0 : 1, "Phase", "Parts of your mix go out of phase (correlation at its lowest moments): " + list + "." + whereTxt, act });
         }
         else matches.push_back ("Phase: no band goes clearly out of phase.");
     }
@@ -320,9 +429,22 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
         // balance: power lean per octave (dB louder on one side)
         auto leanDb = [] (float b) { b = std::clamp (b, -0.99f, 0.99f); return 10.0 * std::log10 ((1.0 + b) / (1.0 - b)); };
         std::vector<std::string> leans;
-        for (auto& o : mix.octaves)
+        for (size_t b = 0; b < mix.octaves.size(); ++b)
+        {
+            const auto& o = mix.octaves[b];
             if (std::abs (leanDb (o.balance)) >= 1.0 && o.relDb > -60.0f)
-                leans.push_back (hz (o.centre) + " leans " + (o.balance > 0 ? "right" : "left") + " by " + f (std::abs (leanDb (o.balance))) + " dB");
+            {
+                const bool right = o.balance > 0;
+                std::string txt = hz (o.centre) + " leans " + (right ? "right" : "left") + " by " + f (std::abs (leanDb (o.balance))) + " dB";
+                const auto w = loc.describe (octFrames (b, [&] (size_t k) { const double l = leanDb (ts.octBal[b][k]); return right ? l >= 2.0 : l <= -2.0; }), ts.frameHop, 5);
+                if (! w.empty())
+                {
+                    txt += " (most " + Locator::at (w) + ")";
+                    located.push_back ({ hz (o.centre) + " leans " + (right ? "right" : "left"), w });
+                }
+                leans.push_back (txt);
+            }
+        }
         if (! leans.empty())
         {
             std::string list; for (size_t i = 0; i < leans.size(); ++i) list += (i ? "; " : "") + leans[i];
@@ -374,6 +496,27 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     {
         d.h2 ("Already matching");
         for (auto& m : matches) d.bullet (m);
+    }
+
+    d.h1 ("Where in the song");
+    if (located.empty())
+        d.para (ts.empty() ? "No timing was recorded for this analysis." : "None of the findings are tied to particular places in the song.");
+    else
+    {
+        d.para (loc.useBars() ? "Bars are counted from the start of the arrangement at " + f (opt.bpm, opt.bpm == std::floor (opt.bpm) ? 0 : 2) + " BPM in "
+                                + std::to_string (opt.timeSigNum) + "/" + std::to_string (opt.timeSigDen) + " (assuming the tempo doesn't change). Loop these bars in your DAW and solo tracks to find the cause."
+                              : loc.host ? "Times are song positions. Bars aren't shown because the tempo wasn't known." 
+                                         : "Times are counted from when the analysis started, because the host didn't report the song position.");
+        if (loc.useBars())
+        {
+            auto& t = d.table ({ "Issue", "Bars", "Song position" }, { 2.4f, 2.6f, 2.6f });
+            for (auto& l : located) { t.rows.push_back ({ l.issue, l.where.bars.empty() ? "-" : l.where.bars, l.where.times }); t.rowStyle.push_back (0); }
+        }
+        else
+        {
+            auto& t = d.table ({ "Issue", loc.host ? "Song position" : "Time into the analysis" }, { 2.4f, 5.2f });
+            for (auto& l : located) { t.rows.push_back ({ l.issue, l.where.times }); t.rowStyle.push_back (0); }
+        }
     }
 
     d.h1 ("Tracks compared");
