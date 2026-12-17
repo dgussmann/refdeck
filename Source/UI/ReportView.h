@@ -173,7 +173,7 @@ public:
     {
         g.fillAll (Theme::bg);
         auto r = getLocalBounds().removeFromTop (headerH).reduced (6, 4);
-        r.removeFromTop (buttonsH + 6);
+        r.removeFromTop (2 * (buttonsH + 6));
         g.setFont (Theme::font (13.0f));
         g.setColour (Theme::text);
         g.drawFittedText (statusMix, r.removeFromTop (18), juce::Justification::centredLeft, 1);
@@ -199,9 +199,12 @@ public:
         scopeBox.setBounds (row.removeFromLeft (250)); row.removeFromLeft (12);
         pauseBtn.setBounds (row.removeFromLeft (120)); row.removeFromLeft (6);
         resetBtn.setBounds (row.removeFromLeft (120));
-        revealBtn.setBounds (row.removeFromRight (120)); row.removeFromRight (6);
-        wordBtn.setBounds (row.removeFromRight (110)); row.removeFromRight (6);
-        pdfBtn.setBounds (row.removeFromRight (100));
+        // save buttons get their own row so they never get squeezed out on narrow windows
+        head.removeFromTop (6);
+        auto row2 = head.removeFromTop (buttonsH);
+        pdfBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (6);
+        wordBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (6);
+        revealBtn.setBounds (row2.removeFromLeft (130));
         viewport.setBounds (r);
         const int w = r.getWidth() - viewport.getScrollBarThickness();
         canvas.setSize (w, juce::jmax (r.getHeight(), canvas.measure (w)));
@@ -209,7 +212,7 @@ public:
 
 private:
     static constexpr double kMinSeconds = 60.0, kGoodSeconds = 180.0;
-    static constexpr int headerH = 104, buttonsH = 26;
+    static constexpr int headerH = 136, buttonsH = 26;
 
     static refdeck::Document instructions()
     {
