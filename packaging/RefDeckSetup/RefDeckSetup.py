@@ -6,9 +6,15 @@ import time
 import Live
 from _Framework.ControlSurface import ControlSurface
 
+from .TemplateBuilder import TemplateBuilder
+
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/RefDeck")
 COMMAND_FILE = os.path.join(SUPPORT_DIR, "setup-command.json")
 STATUS_FILE = os.path.join(SUPPORT_DIR, "setup-status.json")
+# template builds can also be started from a file next to this script (for tools that can reach the script folder but not Application Support)
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUILD_COMMAND = os.path.join(HERE, "build-command.json")
+BUILD_LOG = os.path.join(HERE, "template-build-log.json")
 SEND_NAME = "RefDeck Send"
 
 
@@ -32,6 +38,7 @@ class RefDeckSetup(ControlSurface):
         self._result = {"added": 0, "removed": 0, "skipped": 0, "errors": 0}
         self._restore_track = None
         self._send_item = None
+        self._builder = TemplateBuilder(self, BUILD_LOG)
         self.log_message("RefDeck Setup loaded")
         self._write_status()
 
@@ -40,6 +47,12 @@ class RefDeckSetup(ControlSurface):
         ControlSurface.update_display(self)
         self._tick += 1
         try:
+            if self._builder.active:
+                self._builder.step()
+                if not self._builder.active:
+                    self._message = self._builder.message
+                    self._write_status()
+                return
             if self._queue:
                 self._step()
                 return
@@ -61,7 +74,22 @@ class RefDeckSetup(ControlSurface):
         except Exception:
             return 0
 
+    def _poll_build_file(self):
+        if not os.path.exists(BUILD_COMMAND):
+            return
+        try:
+            with open(BUILD_COMMAND) as f:
+                cmd = json.load(f)
+            os.remove(BUILD_COMMAND)   # one build per file
+        except Exception:
+            return
+        if cmd.get("action") == "build":
+            self._builder.start(cmd)
+            self._message = self._builder.message
+            self._write_status()
+
     def _poll_command(self):
+        self._poll_build_file()
         if not os.path.exists(COMMAND_FILE):
             return
         try:
@@ -74,6 +102,11 @@ class RefDeckSetup(ControlSurface):
             return
         self._last_seq = seq
         action = cmd.get("action", "")
+        if action == "build":
+            self._builder.start(cmd)
+            self._message = self._builder.message
+            self._write_status()
+            return
         skip_muted = bool(cmd.get("skipMuted", True))
         skip_empty = bool(cmd.get("skipEmpty", True))
         self._result = {"added": 0, "removed": 0, "skipped": 0, "errors": 0}
@@ -202,7 +235,7 @@ class RefDeckSetup(ControlSurface):
         except Exception as e:
             self.log_message("RefDeck Setup status: %s" % e)
         status = {"alive": int(time.time()), "lastSeq": self._last_seq, "message": self._message,
-                  "busy": len(self._queue) > 0, "tracks": tracks}
+                  "busy": len(self._queue) > 0 or self._builder.active, "tracks": tracks}
         try:
             if not os.path.isdir(SUPPORT_DIR):
                 os.makedirs(SUPPORT_DIR)

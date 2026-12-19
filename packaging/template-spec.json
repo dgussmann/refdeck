@@ -1,0 +1,737 @@
+{
+ "deleteOthers": true,
+ "tracks": [
+  {
+   "name": "Kick",
+   "type": "audio",
+   "color": 14,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Analog Clip",
+      "Drive": 2,
+      "Output": -2
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Snare",
+   "type": "audio",
+   "color": 14,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 4,
+      "Attack": 10,
+      "Release": 80,
+      "Threshold": -12
+     }
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Analog Clip",
+      "Drive": 1.5,
+      "Output": -1.5
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Clap",
+   "type": "audio",
+   "color": 14,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 3,
+      "Attack": 5,
+      "Release": 60,
+      "Threshold": -12
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Hats",
+   "type": "audio",
+   "color": 14,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Stereo Width": 80
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 2,
+      "Attack": 1,
+      "Release": 40,
+      "Threshold": -15
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Percussion",
+   "type": "audio",
+   "color": 14,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 2,
+      "Attack": 5,
+      "Release": 60,
+      "Threshold": -15
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Sub",
+   "type": "midi",
+   "color": 26,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Mono": true
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Soft Sine",
+      "Drive": 2,
+      "Output": -2,
+      "Dry/Wet": 40
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "808",
+   "type": "midi",
+   "color": 26,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Bass Mono": true,
+      "Bass Freq": 120
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Medium Curve",
+      "Drive": 4,
+      "Output": -4
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Mid Bass 1",
+   "type": "midi",
+   "color": 25,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Bass Mono": true,
+      "Bass Freq": 150
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Medium Curve",
+      "Drive": 3,
+      "Output": -3
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Mid Bass 2",
+   "type": "midi",
+   "color": 25,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Bass Mono": true,
+      "Bass Freq": 150
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Medium Curve",
+      "Drive": 3,
+      "Output": -3
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Mid Bass 3",
+   "type": "midi",
+   "color": 25,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Bass Mono": true,
+      "Bass Freq": 150
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Medium Curve",
+      "Drive": 3,
+      "Output": -3
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Bass FX",
+   "type": "audio",
+   "color": 25,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Bass Mono": true,
+      "Bass Freq": 150
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Medium Curve",
+      "Drive": 2,
+      "Output": -2
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Pad",
+   "type": "midi",
+   "color": 20,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Auto Filter",
+     "params": {
+      "Filter Type": "High",
+      "Frequency": 20
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Lead",
+   "type": "midi",
+   "color": 20,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Soft Sine",
+      "Drive": 2,
+      "Output": -2
+     }
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 3,
+      "Attack": 5,
+      "Release": 80,
+      "Threshold": -15
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Pluck",
+   "type": "midi",
+   "color": 20,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 2,
+      "Attack": 3,
+      "Release": 60,
+      "Threshold": -15
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Vocal",
+   "type": "audio",
+   "color": 20,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 3,
+      "Attack": 5,
+      "Release": 60,
+      "Threshold": -18
+     }
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Soft Sine",
+      "Drive": 1.5,
+      "Dry/Wet": 50
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Riser",
+   "type": "audio",
+   "color": 3,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Auto Filter",
+     "params": {
+      "Filter Type": "High",
+      "Frequency": 20
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Impact",
+   "type": "audio",
+   "color": 3,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Analog Clip",
+      "Drive": 1,
+      "Output": -1
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  },
+  {
+   "name": "Atmos",
+   "type": "audio",
+   "color": 3,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Auto Filter",
+     "params": {
+      "Filter Type": "High",
+      "Frequency": 20
+     }
+    },
+    {
+     "plugin": "RefDeck Send"
+    }
+   ]
+  }
+ ],
+ "returns": [
+  {
+   "name": "Reverb",
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "device": "Reverb",
+     "params": {
+      "Dry/Wet": 100
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    }
+   ]
+  },
+  {
+   "name": "Delay",
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "device": "Delay",
+     "params": {
+      "Dry/Wet": 100
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    }
+   ]
+  }
+ ],
+ "master": {
+  "devices": [
+   {
+    "device": "Utility"
+   },
+   {
+    "plugin": "Pro-Q 4"
+   },
+   {
+    "device": "Glue Compressor",
+    "params": {
+     "Ratio": 2.0,
+     "Attack": 10.0,
+     "Release": true,
+     "Threshold": -6,
+     "Output": 0,
+     "Peak Clip In": false
+    }
+   },
+   {
+    "device": "Saturator",
+    "params": {
+     "Type": "Analog Clip",
+     "Drive": 1,
+     "Output": -1
+    }
+   },
+   {
+    "device": "Limiter",
+    "params": {
+     "Ceiling": -0.3,
+     "Mode": "True Peak"
+    }
+   },
+   {
+    "plugin": "RefDeck"
+   }
+  ]
+ },
+ "groups": [
+  {
+   "name": "DRUMS",
+   "color": 14,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Drum Buss",
+     "params": {
+      "Drive": 10,
+      "Crunch": 0,
+      "Boom Amt": 0
+     }
+    },
+    {
+     "device": "Glue Compressor",
+     "params": {
+      "Ratio": 2.0,
+      "Attack": 10.0,
+      "Release": true,
+      "Threshold": -10,
+      "Output": 0,
+      "Peak Clip In": false
+     }
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Analog Clip",
+      "Drive": 1,
+      "Output": -1
+     }
+    },
+    {
+     "plugin": "RefDeck Send",
+     "off": true
+    }
+   ]
+  },
+  {
+   "name": "SUB",
+   "color": 26,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Mono": true
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 4,
+      "Attack": 1,
+      "Release": 60,
+      "Threshold": -20
+     }
+    },
+    {
+     "plugin": "RefDeck Send",
+     "off": true
+    }
+   ]
+  },
+  {
+   "name": "MID BASS",
+   "color": 25,
+   "devices": [
+    {
+     "device": "Utility",
+     "params": {
+      "Bass Mono": true,
+      "Bass Freq": 150
+     }
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Multiband Dynamics",
+     "params": {
+      "Amount": 25
+     }
+    },
+    {
+     "device": "Compressor",
+     "params": {
+      "Ratio": 4,
+      "Attack": 1,
+      "Release": 60,
+      "Threshold": -20
+     }
+    },
+    {
+     "device": "Saturator",
+     "params": {
+      "Type": "Analog Clip",
+      "Drive": 1,
+      "Output": -1
+     }
+    },
+    {
+     "plugin": "RefDeck Send",
+     "off": true
+    }
+   ]
+  },
+  {
+   "name": "MUSIC",
+   "color": 20,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Glue Compressor",
+     "params": {
+      "Ratio": 2.0,
+      "Attack": 10.0,
+      "Release": true,
+      "Threshold": -12,
+      "Output": 0,
+      "Peak Clip In": false
+     }
+    },
+    {
+     "plugin": "RefDeck Send",
+     "off": true
+    }
+   ]
+  },
+  {
+   "name": "FX",
+   "color": 3,
+   "devices": [
+    {
+     "device": "Utility"
+    },
+    {
+     "plugin": "Pro-Q 4"
+    },
+    {
+     "device": "Glue Compressor",
+     "params": {
+      "Ratio": 2.0,
+      "Attack": 3.0,
+      "Release": true,
+      "Threshold": -12,
+      "Output": 0,
+      "Peak Clip In": false
+     }
+    },
+    {
+     "plugin": "RefDeck Send",
+     "off": true
+    }
+   ]
+  }
+ ]
+}
