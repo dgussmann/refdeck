@@ -2,6 +2,7 @@
 #include <JuceHeader.h>
 #include "../PluginProcessor.h"
 #include "../Dsp/DocExport.h"
+#include "../Dsp/Compare.h"
 #include "Theme.h"
 
 // Draws a report Document (headings, paragraphs, bullets, tables) in the dark theme.
@@ -91,6 +92,185 @@ private:
     }
 };
 
+
+// Reference comparison: pick which references go in group A and group B (one track or several each).
+class CompareChooser : public juce::Component
+{
+public:
+    std::function<void()> onCreate, onBack;
+
+    explicit CompareChooser (RefDeckProcessor& p) : proc (p)
+    {
+        for (auto* b : { &createBtn, &backBtn, &selABtn, &othersBBtn, &clearBtn }) addAndMakeVisible (b);
+        for (auto* e : { &nameA, &nameB }) { addAndMakeVisible (e); e->setJustification (juce::Justification::centredLeft); }
+        addAndMakeVisible (listView);
+        listView.setViewedComponent (&rows, false);
+        listView.setScrollBarsShown (true, false);
+        createBtn.setColour (juce::TextButton::buttonColourId, Theme::loop.withAlpha (0.45f));
+        nameA.setText (proc.reportEngine.compareNameA, false);
+        nameB.setText (proc.reportEngine.compareNameB, false);
+        nameA.onTextChange = [this] { proc.reportEngine.compareNameA = nameA.getText(); };
+        nameB.onTextChange = [this] { proc.reportEngine.compareNameB = nameB.getText(); };
+        createBtn.setTooltip ("Describe how group B differs from group A");
+        selABtn.setTooltip ("Put the reference selected in the track list into group A");
+        othersBBtn.setTooltip ("Put every reference that isn't in group A into group B");
+        createBtn.onClick = [this] { if (onCreate) onCreate(); };
+        backBtn.onClick = [this] { if (onBack) onBack(); };
+        clearBtn.onClick = [this] { proc.reportEngine.compareGroups.clear(); syncToggles(); };
+        selABtn.onClick = [this]
+        {
+            if (auto t = proc.getTrack (proc.getSelectedIndex())) { proc.reportEngine.compareGroups[t->id] = 1; syncToggles(); }
+        };
+        othersBBtn.onClick = [this]
+        {
+            for (auto& rw : rows.items) if (group (rw->id) != 1) proc.reportEngine.compareGroups[rw->id] = 2;
+            syncToggles();
+        };
+        refresh();
+    }
+
+    // the chosen groups, analysed tracks only
+    std::set<int> ids (int g) const
+    {
+        std::set<int> out;
+        for (auto& [id, grp] : proc.reportEngine.compareGroups) if (grp == g) out.insert (id);
+        return out;
+    }
+    juce::String groupName (int g) const
+    {
+        auto t = (g == 1 ? nameA : nameB).getText().trim();
+        return t.isEmpty() ? (g == 1 ? "Group A" : "Group B") : t;
+    }
+
+    // called from the Report page's timer: rebuild when the track list changes, update "analysing" marks
+    void refresh()
+    {
+        auto tracks = proc.getTracksSnapshot();
+        std::vector<int> idsNow; for (auto& t : tracks) idsNow.push_back (t->id);
+        if (idsNow != shownIds)
+        {
+            shownIds = idsNow;
+            rows.items.clear();
+            for (auto& t : tracks)
+            {
+                auto rw = std::make_unique<Row>();
+                rw->id = t->id;
+                rw->name.setText (t->name, juce::dontSendNotification);
+                rw->name.setColour (juce::Label::textColourId, Theme::text);
+                rw->a.setClickingTogglesState (true); rw->b.setClickingTogglesState (true);
+                rw->a.setColour (juce::TextButton::buttonOnColourId, Theme::streamA.withAlpha (0.7f));
+                rw->b.setColour (juce::TextButton::buttonOnColourId, Theme::streamB.withAlpha (0.7f));
+                const int id = t->id;
+                rw->a.onClick = [this, id] { setGroup (id, 1); };
+                rw->b.onClick = [this, id] { setGroup (id, 2); };
+                for (juce::Component* c : { (juce::Component*) &rw->name, (juce::Component*) &rw->a, (juce::Component*) &rw->b }) rows.addAndMakeVisible (c);
+                rows.items.push_back (std::move (rw));
+            }
+            // forget tracks that were removed
+            for (auto it = proc.reportEngine.compareGroups.begin(); it != proc.reportEngine.compareGroups.end();)
+                it = std::find (idsNow.begin(), idsNow.end(), it->first) == idsNow.end() ? proc.reportEngine.compareGroups.erase (it) : std::next (it);
+            syncToggles();
+            resized();
+        }
+        int nA = 0, nB = 0;
+        for (auto& rw : rows.items)
+        {
+            const bool ready = proc.reportEngine.hasProfile (rw->id);
+            const auto c = ready ? Theme::text : Theme::textDim;
+            if (rw->name.findColour (juce::Label::textColourId) != c) rw->name.setColour (juce::Label::textColourId, c);
+            if (ready && group (rw->id) == 1) ++nA;
+            if (ready && group (rw->id) == 2) ++nB;
+        }
+        createBtn.setEnabled (nA > 0 && nB > 0);
+        juce::String st = rows.items.empty() ? "No references loaded. Add some with + Files or + Folder."
+                        : "Group A: " + juce::String (nA) + ", group B: " + juce::String (nB) + " analysed track" + (nA + nB == 1 ? "" : "s") + ".";
+        if (st != status) { status = st; repaint(); }
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (Theme::panel);
+        auto r = getLocalBounds().reduced (10, 8);
+        g.setColour (Theme::text); g.setFont (Theme::font (16.0f, true));
+        g.drawText ("Compare references", r.removeFromTop (22), juce::Justification::centredLeft);
+        g.setColour (Theme::textDim); g.setFont (Theme::font (13.0f));
+        g.drawFittedText ("Put one or more references in group A and one or more in group B, then press Create comparison. The report describes how B differs from A. "
+                          "Name the groups if you like (for example \"Label releases\" and \"My last EP\"). Greyed tracks are still being analysed.",
+                          r.removeFromTop (36), juce::Justification::topLeft, 2);
+        g.setColour (Theme::text);
+        g.drawText ("Name of group A", labelA, juce::Justification::centredLeft);
+        g.drawText ("Name of group B", labelB, juce::Justification::centredLeft);
+        g.setColour (Theme::textDim);
+        g.drawText (status, statusArea, juce::Justification::centredLeft);
+        g.drawText ("A", headA, juce::Justification::centred);
+        g.drawText ("B", headB, juce::Justification::centred);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (10, 8);
+        r.removeFromTop (22 + 36 + 4);
+        auto n1 = r.removeFromTop (24); labelA = n1.removeFromLeft (120); nameA.setBounds (n1.removeFromLeft (260));
+        r.removeFromTop (4);
+        auto n2 = r.removeFromTop (24); labelB = n2.removeFromLeft (120); nameB.setBounds (n2.removeFromLeft (260));
+        r.removeFromTop (8);
+        auto bt = r.removeFromTop (26);
+        createBtn.setBounds (bt.removeFromLeft (160)); bt.removeFromLeft (6);
+        backBtn.setBounds (bt.removeFromLeft (130)); bt.removeFromLeft (18);
+        selABtn.setBounds (bt.removeFromLeft (150)); bt.removeFromLeft (6);
+        othersBBtn.setBounds (bt.removeFromLeft (150)); bt.removeFromLeft (6);
+        clearBtn.setBounds (bt.removeFromLeft (80));
+        r.removeFromTop (6);
+        statusArea = r.removeFromTop (18);
+        auto head = r.removeFromTop (18);
+        headA = head.removeFromLeft (40); headB = head.removeFromLeft (40);
+        listView.setBounds (r);
+        const int w = r.getWidth() - listView.getScrollBarThickness();
+        const int rh = 26;
+        rows.setSize (w, juce::jmax (r.getHeight(), (int) rows.items.size() * rh));
+        int y = 0;
+        for (auto& rw : rows.items)
+        {
+            juce::Rectangle<int> line (0, y, w, rh - 2);
+            rw->a.setBounds (line.removeFromLeft (36).reduced (2, 1)); line.removeFromLeft (4);
+            rw->b.setBounds (line.removeFromLeft (36).reduced (2, 1)); line.removeFromLeft (8);
+            rw->name.setBounds (line);
+            y += rh;
+        }
+    }
+
+private:
+    struct Row { int id = 0; juce::Label name; juce::TextButton a { "A" }, b { "B" }; };
+    struct Rows : juce::Component { std::vector<std::unique_ptr<Row>> items; };
+
+    int group (int id) const { auto it = proc.reportEngine.compareGroups.find (id); return it == proc.reportEngine.compareGroups.end() ? 0 : it->second; }
+    void setGroup (int id, int g)
+    {
+        auto& m = proc.reportEngine.compareGroups;
+        if (group (id) == g) m.erase (id); else m[id] = g;   // clicking the lit button takes the track out again
+        syncToggles();
+    }
+    void syncToggles()
+    {
+        for (auto& rw : rows.items)
+        {
+            rw->a.setToggleState (group (rw->id) == 1, juce::dontSendNotification);
+            rw->b.setToggleState (group (rw->id) == 2, juce::dontSendNotification);
+        }
+        refreshStatusOnly();
+    }
+    void refreshStatusOnly() { status.clear(); }
+
+    RefDeckProcessor& proc;
+    juce::TextButton createBtn { "Create comparison" }, backBtn { "Back to report" }, selABtn { "Selected track -> A" }, othersBBtn { "All others -> B" }, clearBtn { "Clear" };
+    juce::TextEditor nameA, nameB;
+    juce::Viewport listView;
+    Rows rows;
+    std::vector<int> shownIds;
+    juce::String status;
+    juce::Rectangle<int> labelA, labelB, statusArea, headA, headB;
+};
+
 // The Report page: analysis status, Create report, the report itself, and Save as PDF / Word.
 class ReportView : public juce::Component
 {
@@ -99,7 +279,12 @@ public:
 
     explicit ReportView (RefDeckProcessor& p) : proc (p)
     {
-        for (auto* b : { &createBtn, &pauseBtn, &resetBtn, &pdfBtn, &wordBtn, &revealBtn }) addAndMakeVisible (b);
+        for (auto* b : { &createBtn, &pauseBtn, &resetBtn, &pdfBtn, &wordBtn, &revealBtn, &compareBtn }) addAndMakeVisible (b);
+        addChildComponent (chooserPanel);
+        chooserPanel.onBack = [this] { showChooser (false); };
+        chooserPanel.onCreate = [this] { createComparison(); };
+        compareBtn.onClick = [this] { showChooser (! chooserPanel.isVisible()); };
+        compareBtn.setTooltip ("Compare reference tracks with each other - one track or a group against another - and write a report on how they differ");
         addAndMakeVisible (scopeBox);
         addAndMakeVisible (viewport);
         viewport.setViewedComponent (&canvas, false);
@@ -166,6 +351,7 @@ public:
         pdfBtn.setEnabled (hasReport); wordBtn.setEnabled (hasReport);
         progress = juce::jlimit (0.0, 1.0, secs / kGoodSeconds);
         if (mixLine != statusMix || refLine != statusRefs) { statusMix = mixLine; statusRefs = refLine; repaint (0, 0, getWidth(), headerH); }
+        if (chooserPanel.isVisible()) chooserPanel.refresh();
         if (e.capture.dropped.exchange (false)) message = "Some audio was skipped because the computer was busy; the analysis carries on.";
     }
 
@@ -204,8 +390,10 @@ public:
         auto row2 = head.removeFromTop (buttonsH);
         pdfBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (6);
         wordBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (6);
-        revealBtn.setBounds (row2.removeFromLeft (130));
+        revealBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (18);
+        compareBtn.setBounds (row2.removeFromLeft (170));
         viewport.setBounds (r);
+        chooserPanel.setBounds (r);
         const int w = r.getWidth() - viewport.getScrollBarThickness();
         canvas.setSize (w, juce::jmax (r.getHeight(), canvas.measure (w)));
     }
@@ -226,6 +414,7 @@ private:
         d.bullet ("For a clean read, turn the DAW's loop off, play once from the start and stop at the end of the song - looped bars would count twice.");
         d.bullet ("Press Create report. Save it as a PDF or a Word document wherever you like.");
         d.bullet ("After changing the mix, press Reset analysis and play the song again before making a new report.");
+        d.bullet ("To compare reference tracks with each other, press Compare references..., put one or more tracks in group A and in group B, and press Create comparison. No playback is needed.");
         d.small ("The mix is measured before any match gain, so Match and the A/B levels don't change the results. Pause analysis stops it measuring, for example while you play something else through the project.");
         return d;
     }
@@ -264,9 +453,39 @@ private:
                 bl.insert (at, add.begin(), add.end());
             }
         e.lastReport = doc;
+        lastWasComparison = false;
         canvas.doc = doc;
         message = "Report created from " + Theme::formatTime (mix.seconds).upToFirstOccurrenceOf (".", false, false) + " of your mix and "
                   + juce::String ((int) refs.size()) + (refs.size() == 1 ? " reference." : " references.");
+        resized();
+        viewport.setViewPosition (0, 0);
+        tick();
+        repaint();
+    }
+
+    void showChooser (bool show)
+    {
+        chooserPanel.setVisible (show);
+        viewport.setVisible (! show);
+        compareBtn.setButtonText (show ? "Back to report" : "Compare references...");
+        if (show) chooserPanel.refresh();
+    }
+
+    void createComparison()
+    {
+        auto& e = proc.reportEngine;
+        auto A = e.profilesFor (chooserPanel.ids (1)), B = e.profilesFor (chooserPanel.ids (2));
+        if (A.empty() || B.empty()) { message = "Put at least one analysed reference in each group."; repaint(); return; }
+        refdeck::CompareOptions o;
+        o.nameA = chooserPanel.groupName (1).toStdString(); o.nameB = chooserPanel.groupName (2).toStdString();
+        if (o.nameA == o.nameB) { o.nameA += " (A)"; o.nameB += " (B)"; }
+        o.dateText = juce::Time::getCurrentTime().formatted ("%d %B %Y, %H:%M").toStdString();
+        auto doc = std::make_shared<refdeck::Document> (refdeck::buildComparison (A, B, o));
+        e.lastReport = doc;
+        lastWasComparison = true;
+        canvas.doc = doc;
+        message = "Comparison created: " + juce::String (o.nameA) + " (" + juce::String ((int) A.size()) + ") against " + juce::String (o.nameB) + " (" + juce::String ((int) B.size()) + ").";
+        showChooser (false);
         resized();
         viewport.setViewPosition (0, 0);
         tick();
@@ -279,7 +498,7 @@ private:
         if (doc == nullptr) return;
         static juce::File lastFolder;
         auto folder = lastFolder.isDirectory() ? lastFolder : juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
-        const auto name = "RefDeck report " + juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H%M") + (word ? ".docx" : ".pdf");
+        const auto name = juce::String (lastWasComparison ? "RefDeck comparison " : "RefDeck report ") + juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H%M") + (word ? ".docx" : ".pdf");
         chooser = std::make_unique<juce::FileChooser> (word ? "Save the report as a Word document" : "Save the report as a PDF",
                                                        folder.getChildFile (name), word ? "*.docx" : "*.pdf");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
@@ -323,6 +542,9 @@ private:
     RefDeckProcessor& proc;
     juce::TextButton createBtn { "Create report" }, pauseBtn { "Pause analysis" }, resetBtn { "Reset analysis" };
     juce::TextButton pdfBtn { "Save PDF..." }, wordBtn { "Save Word..." }, revealBtn { "Show in Finder" };
+    juce::TextButton compareBtn { "Compare references..." };
+    CompareChooser chooserPanel { proc };
+    bool lastWasComparison = false;
     juce::ComboBox scopeBox;
     juce::Viewport viewport;
     ReportCanvas canvas;

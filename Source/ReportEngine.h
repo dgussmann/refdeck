@@ -1,4 +1,6 @@
 #pragma once
+#include <set>
+#include <map>
 #include <JuceHeader.h>
 #include <functional>
 #include <map>
@@ -117,6 +119,25 @@ public:
         }
         return out;
     }
+
+    // profiles of the given references (by track id), in list order; tracks still analysing are left out
+    std::vector<refdeck::NamedProfile> profilesFor (const std::set<int>& ids)
+    {
+        std::vector<refdeck::NamedProfile> out;
+        std::lock_guard<std::mutex> lk (refLock);
+        for (auto& t : getTracks())
+        {
+            if (ids.count (t->id) == 0) continue;
+            auto it = refs.find (t->id);
+            if (it != refs.end() && it->second.key == keyFor (t) && it->second.profile.valid())
+                out.push_back ({ t->name.toStdString(), it->second.profile, t->lengthSec.load() });
+        }
+        return out;
+    }
+
+    // reference comparison: which group each reference is in (track id -> 1 = A, 2 = B), kept while the plugin is open
+    std::map<int, int> compareGroups;
+    juce::String compareNameA { "Group A" }, compareNameB { "Group B" };
 
     // the last report made (kept while the plugin is open, so it survives closing the window)
     std::shared_ptr<refdeck::Document> lastReport;

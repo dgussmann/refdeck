@@ -8,6 +8,7 @@
 #include "Dsp/Align.h"
 #include "Dsp/DocExport.h"
 #include "Dsp/Phasing.h"
+#include "Dsp/Compare.h"
 #include "Bus/BusReader.h"
 #include <random>
 #include <cstdio>
@@ -370,6 +371,31 @@ int main()
             if (! (inSummary && firstRec && inWhere)) for (auto& b : d7.blocks) if (b.type == DocBlock::Table) for (auto& r : b.rows) std::printf ("    [%s | %s]\n", r[0].c_str(), r.size() > 2 ? r[2].c_str() : "");
             std::printf ("    (summary %d, first rec %d, where %d)\n", inSummary, firstRec, inWhere);
             check (inSummary && firstRec && inWhere, "report: track-phasing finding in summary, first recommendation, and Where table", 0);
+            // 8) reference comparison: B is 1.6 dB louder - 1.0 from peaking higher, 0.6 from being denser - and has 3 dB more presence
+            {
+                AudioProfile pa = ref, pb = ref;
+                for (auto* q : { &pa, &pb }) for (auto& o : q->octaves) o.relDb = -10.0f;   // a full-range spectrum
+                pa.integrated = -8.6f; pa.truePeak = -0.4f; pa.plr = 8.2f;
+                pb.integrated = -7.0f; pb.truePeak = 0.6f;  pb.plr = 7.6f; pb.psrMedian = ref.psrMedian - 0.4f;
+                for (auto& o : pb.octaves) if (o.centre > 2800 && o.centre < 5600) o.relDb += 3.0f;
+                CompareOptions co; co.nameA = "Mine"; co.nameB = "Label";
+                auto dc = buildComparison ({ { "Track 1", pa, 200 } }, { { "Track 2", pb, 210 } }, co);
+                std::string diffs, alike;
+                for (auto& b : dc.blocks)
+                {
+                    if (b.type == DocBlock::Table && b.header.size() == 4 && b.header[2] == "What differs") for (auto& r : b.rows) diffs += r[2] + "\n";
+                    if (b.type == DocBlock::Bullet) alike += b.text + "\n";
+                }
+                std::printf ("%s", diffs.c_str());
+                check (has (diffs, "Label is 1.6 dB louder than Mine") && has (diffs, "1.0 dB of that comes from peaking higher and 0.6 dB from a denser"), "compare: loudness split into peak level and density", 0);
+                check (has (diffs, "Label has more 4 kHz (presence)") && has (diffs, "up to 3.0 dB"), "compare: presence difference found", 0);
+                check (! has (diffs, "LRA") && has (alike, "Loudness range"), "compare: equal measures listed as alike", 0);
+                // groups: a difference smaller than the spread inside the groups isn't counted as clear
+                AudioProfile a1 = ref, a2 = ref, b1 = ref; a1.lra = 4.0f; a2.lra = 12.0f; b1.lra = 10.5f;
+                auto dg = buildComparison ({ { "A1", a1, 200 }, { "A2", a2, 200 } }, { { "B1", b1, 200 } }, co);
+                std::string gd; for (auto& b : dg.blocks) if (b.type == DocBlock::Table && b.header.size() == 4 && b.header[2] == "What differs") for (auto& r : b.rows) gd += r[2] + "\n";
+                check (! has (gd, "contrast between sections") || has (gd, "vary more than this"), "compare: in-group spread keeps a 2.5 LU LRA gap from counting as clear", 0);
+            }
         }
         {
             // track-against-track phasing: a doubled noise layer offset by 1 ms, and a sub cancelled by an inverted, quieter copy
