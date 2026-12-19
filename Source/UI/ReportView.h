@@ -223,6 +223,7 @@ private:
         d.h2 ("How to make one");
         d.bullet ("Load at least one reference track (+ Files or + Folder). You can use as many as you like; RefDeck analyses each whole file in the background.");
         d.bullet ("Play your mix in your DAW. RefDeck measures it while the song plays, whichever page is showing. Play at least a minute - the whole song is best, so the drops and the quieter parts are both included.");
+        d.bullet ("For a clean read, turn the DAW's loop off, play once from the start and stop at the end of the song - looped bars would count twice.");
         d.bullet ("Press Create report. Save it as a PDF or a Word document wherever you like.");
         d.bullet ("After changing the mix, press Reset analysis and play the song again before making a new report.");
         d.small ("The mix is measured before any match gain, so Match and the A/B levels don't change the results. Pause analysis stops it measuring, for example while you play something else through the project.");

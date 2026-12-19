@@ -235,21 +235,86 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     const Stat CL  = stat (refs, [] (const AudioProfile& p) { return (double) p.corrLowAll; });
 
     // ---- loudness ----
+    // A loudness gap has several possible causes, and the fix differs for each. Integrated loudness = true peak - PLR,
+    // so the gap splits into "peak level" (where the master's peaks sit) and "density" (how far the body sits below
+    // them). Only the density part is helped by more clipping or limiting; advising that when the mix is already as
+    // dense as the references just squashes it further.
+    const Stat LOUD  = stat (refs, [] (const AudioProfile& p) { return (double) p.stP95; });
+    const Stat QUIET = stat (refs, [] (const AudioProfile& p) { return (double) p.stP10; });
+    auto octDiff = [&] (double fLo, double fHi)   // mean loudness-matched difference over the octaves in [fLo, fHi]
+    {
+        double sum = 0; int n = 0;
+        for (size_t b = 0; b < mix.octaves.size(); ++b)
+            if (mix.octaves[b].centre >= fLo && mix.octaves[b].centre <= fHi)
+            {
+                const Stat o = stat (refs, [b] (const AudioProfile& p) { return b < p.octaves.size() ? (double) p.octaves[b].relDb : -120.0; });
+                if (o.mean > -110.0) { sum += mix.octaves[b].relDb - o.mean; ++n; }
+            }
+        return n ? sum / n : 0.0;
+    };
     const double dI = mix.integrated - I.mean;
+    const double dPLR = mix.plr - PLR.mean;
+    const double dPsrTyp = mix.psrMedian - PSR.mean;
     if (dI <= -1.0)
     {
-        const double headroom = std::max (0.0, -1.0 - (double) mix.truePeak);        // unused room below a -1 dBTP ceiling
-        const double fromCeiling = std::min (-dI, headroom);
-        const double fromDensity = -dI - fromCeiling;
-        std::string act;
-        if (fromCeiling >= 0.5)
-            act += "Your peaks only reach " + f (mix.truePeak) + " dBTP, so about " + f (fromCeiling) + " dB can come from simply raising the level into the limiter "
-                   "(Utility gain or the limiter's input) until the true peak sits at -1 dBTP. ";
-        if (fromDensity >= 0.5)
-            act += "The other " + f (fromDensity) + " dB has to come from density: shave 1-2 dB off the drum peaks with a clipper or saturation before the limiter, "
-                   "then add the limiter drive in small steps (keep its gain reduction under about 4-5 dB). ";
-        act += "Keep the ceiling at -1 dBTP.";
-        recs.push_back ({ dI <= -3.0 ? 0 : 1, "Loudness", "Your mix is " + f (-dI) + " dB quieter than " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS integrated).", act });
+        const double gap = -dI;
+        const double unused = std::max (0.0, -1.0 - (double) mix.truePeak);                 // room left under a -1 dBTP ceiling
+        const double refsAbove = std::max (0.0, TP.mean - std::max (-1.0, (double) mix.truePeak)); // references peaking higher than -1 / your peak
+        const bool alreadyDense = dPLR <= 0.5 && dPsrTyp <= 0.5;                             // as dense as the references, or more
+        const double density = alreadyDense ? 0.0 : std::max (0.0, std::min (dPLR, dPsrTyp + 1.0));
+        const double dropGap = mix.stP95 - LOUD.mean;                                        // loudest 5%: the drops
+        const double quietGap = mix.stP10 - QUIET.mean;
+        const double sub = octDiff (20, 70), presence = octDiff (1400, 5700);
+
+        std::vector<std::string> causes, steps;
+        int prio = gap >= 3.0 ? 0 : 1;
+        if (unused >= 0.5)
+        {
+            causes.push_back ("your peaks stop at " + f (mix.truePeak) + " dBTP, leaving " + f (unused) + " dB unused below -1 dBTP");
+            steps.push_back ("Raise the level into the limiter (its input, or a Utility before it) by about " + f (std::min (gap, unused)) + " dB, until the true peak reaches -1 dBTP.");
+        }
+        if (density >= 0.5)
+        {
+            causes.push_back ("your hits stick out further above the body than " + refPoss() + " (PLR " + f (mix.plr) + " vs " + f (PLR.mean) + " LU)");
+            steps.push_back ("Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, "
+                             "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "
+                             "Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
+        }
+        if (refsAbove >= 0.5)
+        {
+            causes.push_back (std::string (many ? "the references" : "the reference") + " peak higher (" + f (TP.mean, 1, true) + " dBTP on average vs your " + f (mix.truePeak, 1, true) + ")");
+            steps.push_back ("That gap is peak level, not punch. For a club or DJ version, a limiter ceiling of -0.5 to -0.3 dBTP gains about " + f (std::min (refsAbove, std::max (0.0, -0.3 - std::max (-1.0, (double) mix.truePeak)))) +
+                             " dB with no extra squashing; keep a -1 dBTP version for streaming, where loudness is normalised anyway.");
+        }
+        if (quietGap <= -1.5 && dropGap > dI + 0.5)
+        {
+            causes.push_back ("your quieter sections sit lower than " + refPoss() + " (quietest 10% " + f (mix.stP10) + " vs " + f (QUIET.mean) + " LUFS) - the drops are only " + f (std::max (0.0, -dropGap)) + " dB quieter");
+            steps.push_back ("That is contrast, not a fault: the integrated figure averages the whole song. Judge loudness by the drops (loudest 5% of the song in the table below).");
+        }
+        if (sub >= 1.5)
+        {
+            causes.push_back ("there is more deep sub than in " + refAvgName() + " (+" + f (sub) + " dB below 70 Hz), which uses peak headroom without sounding much louder");
+            steps.push_back ("Trim 1-2 dB below about 50 Hz (or raise the sub's high-pass a little), then give the freed headroom back to the limiter.");
+        }
+        if (presence <= -1.5)
+        {
+            causes.push_back ("there is less 2-4 kHz presence than in " + refAvgName() + " (" + f (presence, 1, true) + " dB) - the range ears and loudness meters weight most");
+            steps.push_back ("Add presence with saturation on the mid bass and leads, or a broad +1 dB bell around 3 kHz before the master clipper.");
+        }
+        if (alreadyDense)
+            steps.push_back ("Don't add more clipping or limiting: your mix is already as dense as " + refAvgName() + " (PLR " + f (mix.plr) + " vs " + f (PLR.mean) + " LU, typical PSR " + f (mix.psrMedian) + " vs " + f (PSR.mean) + " dB), so more would only cost punch.");
+        if (causes.empty())
+        {
+            causes.push_back ("the gap is spread over peak level and density");
+            steps.push_back ("Raise the limiter input in 0.5 dB steps while watching the typical PSR; stop before it drops below about " + f (PSR.mean - 0.5) + " dB.");
+        }
+        // only a density shortfall is a real mix problem; peak level, contrast and a dense-enough mix make it low priority
+        if (density < 0.5 && unused < 0.5) prio = 2;
+        std::string finding = "Your mix is " + f (gap) + " dB quieter than " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS integrated). Why: ";
+        for (size_t i = 0; i < causes.size(); ++i) finding += (i ? "; " : "") + causes[i];
+        finding += ".";
+        std::string act; for (auto& st : steps) act += (act.empty() ? "" : " ") + st;
+        recs.push_back ({ prio, "Loudness", finding, act });
     }
     else if (dI >= 1.0)
     {
@@ -261,11 +326,11 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     else matches.push_back ("Loudness: within 1 dB of " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS).");
 
     // ---- true peak ----
-    if (mix.truePeak > -1.0f)
+    if (mix.truePeak > -0.95f)   // -1.0 as displayed is fine
     {
-        std::string act = "Set the master limiter to True Peak mode with the ceiling at -1.0 dB (or lower), so peaks between samples don't distort after MP3/AAC conversion.";
-        if (TP.hi > 0.0) act += " Some references peak above 0 dBTP; that is common for club masters but isn't worth copying.";
-        Rec r { mix.truePeak > 0.0f ? 0 : 1, "Peaks", "Your mix's true peak reaches " + f (mix.truePeak, 1, true) + " dBTP, above the usual -1 dBTP safety margin.", act };
+        std::string act = "For streaming, set the master limiter to True Peak mode with the ceiling at -1.0 dB, so peaks between samples don't distort after MP3/AAC conversion.";
+        if (TP.mean > -1.0) act += " " + std::string (many ? "Your references peak" : "The reference peaks") + " at " + f (TP.mean, 1, true) + " dBTP on average, so a higher ceiling (up to about -0.3 dBTP) is a normal choice for a club or DJ version - just keep a separate -1 dBTP export for streaming.";
+        Rec r { mix.truePeak > 0.0f ? 0 : (TP.mean > -1.0 && mix.truePeak <= 0.0f ? 2 : 1), "Peaks", "Your mix's true peak reaches " + f (mix.truePeak, 1, true) + " dBTP, above the usual -1 dBTP safety margin.", act };
         std::vector<double> t;
         for (size_t k = 0; k < ts.peakTime.size(); ++k) if (ts.peakDb[k] > -1.0f) t.push_back (ts.peakTime[k]);
         addWhere (r, "True peak above -1 dBTP", loc.describe (t, 0.1, 1), "Peaks go over");
@@ -280,7 +345,9 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     {
         recs.push_back ({ dPsr >= 2.0 ? 0 : 1, "Dynamics",
             "Your mix is less dense: its typical PSR is " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ", so its hits stick out " + f (dPsr) + " dB further above the body of the sound.",
-            "Bring the peaks closer to the body: 1-2 dB of clipping or saturation on the drum bus, gentle glue compression on the master (2:1, slow attack, 1-3 dB of gain reduction), then a little more limiter. Re-check until the typical PSR is near " + f (PSR.mean) + " dB." });
+            "Bring the peaks closer to the body in small steps at several places: 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, about 2 dB from a clipper on the master before the limiter, "
+            "then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. Saturating the bass and mids raises the body without adding peaks. Re-check until the typical PSR is near " + f (PSR.mean) + " dB"
+            + std::string (many ? " (the average of all references - matching only the densest one gives a more crushed master than most of them)." : ".") });
         const float thr = (float) std::max (P90.mean, PSR.mean + 2.0);
         addWhere (recs.back(), "Least dense: PSR above " + f (thr) + " dB", psrWhere ([thr] (float v) { return v > thr; }), "Most noticeable");
     }
@@ -288,7 +355,11 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     {
         recs.push_back ({ dPsr <= -2.0 ? 0 : 1, "Dynamics",
             "Your mix is more squashed: typical PSR " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ".",
-            "Back off the processing that flattens the peaks: lower the limiter input or the drum clipper by about " + f (-dPsr) + " dB, or raise the bus compressor's threshold. The kick and snare should snap again." });
+            "Find the stage that works hardest and back it off by about " + f (-dPsr) + " dB in total. Watch the master limiter's gain reduction (reset its peak hold first): more than about 4-5 dB on the hits is the usual cause. "
+            "If one sound (often the snare) makes it jump much more than the others, that sound is too loud or too spiky at the source - check for the same sample layered on two tracks, which can add up to 6 dB of peak. "
+            "Also check each clipper takes only 1-2 dB: the gain before a clipper sets how hard it works, the fader after it sets the level. "
+            "Turn off clip or soft-clip options on master compressors, and leave a bus compressor off if the drums sound better without it. "
+            "If the mix gets too quiet afterwards, win the level back with a master clipper of about 2 dB before the limiter, not more limiting." });
         const float thr = (float) std::min (P10.mean, PSR.mean - 2.0);
         addWhere (recs.back(), "Most squashed: PSR below " + f (thr) + " dB", psrWhere ([thr] (float v) { return v < thr; }), "Most squashed");
     }
@@ -312,10 +383,14 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     const double dLra = std::max (0.0f, mix.lra) - LRA.mean;
     if (dLra <= -2.0)
         recs.push_back ({ 1, "Arrangement", "Less contrast between sections: loudness range " + f (mix.lra) + " LU vs " + f (LRA.mean) + " LU.",
-            "Make breakdowns and intros quieter and sparser (drop the sub and drums, thin the mids) so the drops land harder. Automating the bus compressor or limiter input down in the breaks also helps." });
+            "Make intros and breakdowns quieter and sparser so the drops land harder: 3-4 dB of gain automation on the master before its compressor and limiter (quieter and less squashed in one move), "
+            "keep the sub and kick out until the drop, sweep a high-pass on the intro pads from about 300 Hz down to 20 Hz over the last 8 bars, and leave a beat of near-silence just before the drop. "
+            "Aim for the quietest 10% of the song around " + f (QUIET.mean) + " LUFS short-term (now " + f (mix.stP10) + ")."
+            + std::string (mix.seconds < 150.0 ? " Note: a short piece with one drop naturally measures a lower loudness range than full-length references, so you don't need to match it exactly." : "") });
     else if (dLra >= 3.0)
         recs.push_back ({ 1, "Arrangement", "More contrast between sections than " + refAvgName() + ": loudness range " + f (mix.lra) + " LU vs " + f (LRA.mean) + " LU.",
-            "If the quiet sections feel too far away, bring them up 1-3 dB, or add a sustained layer (pad, noise, sub drone) to them." });
+            "Your quietest 10% sits at " + f (mix.stP10) + " LUFS short-term against " + f (QUIET.mean) + " for " + refAvgName() + ". If the quiet sections feel too far away, bring them up 1-3 dB (for example by easing an intro gain dip), "
+            "open filters on intro layers a little earlier, or add a sustained layer (pad, noise, sub drone) to them." });
     else matches.push_back ("Section contrast: loudness range " + f (mix.lra) + " LU vs " + f (LRA.mean) + " LU.");
 
     // ---------------- tonal balance (octaves, loudness-matched) ----------------
@@ -403,7 +478,11 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
             std::string list; for (size_t i = 0; i < bad.size(); ++i) list += (i ? "; " : "") + bad[i];
             std::string act = lowBad ? "Below about 160 Hz this cancels in mono and on club systems: put Bass Mono (Utility, 120-160 Hz) on the master and remove chorus, phasers, wideners or Haas delays from the bass and sub tracks. "
                                      : "";
-            act += "Above that, find the widest layers (Stereo page) and reduce their width or chorus; check with Monitor set to Mono that nothing important disappears.";
+            act += "Correlation compares the left and right channels, so two separate mono tracks can't cause this - look for one stereo source (a stereo sample, widener, chorus or Haas delay). "
+                   "Find it by switching suspects to mono one at a time (Utility Width 0%) while watching the Correlation page. "
+                   "Then keep that sound's body mono and its top wide: a side-only low cut at 2-3 kHz (an EQ in mid/side mode), or less width. "
+                   "If the sound gets thinner or quieter in mono, its two sides cancel - use just one channel (Utility input Left or Right) and add width with a reverb send instead. "
+                   "For layered copies of the same sound, also try flipping one layer's polarity.";
             std::string whereTxt;
             if (! wheres.empty())
             {
@@ -477,8 +556,24 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
                  "The most important ones first:";
         d.para (s);
         for (size_t i = 0; i < std::min<size_t> (recs.size(), 5); ++i) d.bullet (recs[i].finding);
-        if (mix.seconds < 120.0)
+        // how the mix was played: from the start? looped or jumped back (parts counted twice)?
+        double tMin = 1e9, tMax = -1e9; int jumpsBack = 0;
+        for (size_t k = 0; k < ts.frameTime.size(); ++k)
+        {
+            const double t = ts.frameTime[k];
+            tMin = std::min (tMin, t); tMax = std::max (tMax, t);
+            if (k > 0 && t < ts.frameTime[k - 1] - 1.0) ++jumpsBack;
+        }
+        const bool known = ts.hostTime && ! ts.frameTime.empty();
+        const double repeated = known ? mix.seconds - (tMax - tMin) : 0.0;
+        const bool fromStart = known && tMin < 5.0;
+        if (known && (jumpsBack > 0 || repeated > 6.0))
+            d.small ("Part of the song played more than once (the transport looped or jumped back" + std::string (repeated > 6.0 ? ", about " + time (repeated) + " counted twice" : "") +
+                     "), so those bars weigh more in the results. For a clean read: turn the loop off, Reset analysis, play once from the start and stop at the end of the song.");
+        if (mix.seconds < 120.0 && ! (fromStart && jumpsBack == 0))
             d.small ("Only " + time (mix.seconds) + " of the mix was analysed. Results are more reliable when the whole song (or at least 2 minutes covering the drops and the quieter parts) has played.");
+        else if (mix.seconds < 120.0)
+            d.small ("Analysed from the start of the song to " + time (tMax) + ". If the song is longer, play it to the end before creating the report.");
     }
 
     d.h1 ("Recommendations");
@@ -624,7 +719,10 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
              "PSR is sampled every 100 ms from 3-second windows and gated like the loudness range, so silence and fade-outs don't count. "
              "Spectrum, width, correlation and balance come from 8192-point FFTs with 50% overlap over everything analysed. "
              "The mix is measured from what played through RefDeck before any match gain; references are measured from the whole file. "
-             "Recommendations are starting points: trust your ears, and re-check in RefDeck after each change.");
+             "Recommendations are starting points: trust your ears, and re-check in RefDeck after each change. "
+             "For each check, press Reset analysis after changing the mix (otherwise the report averages before and after), turn the loop off, play from the start and stop at the end of the song. "
+             "Integrated loudness averages the whole song, so a quiet intro lowers it even when the drops are as loud as the references - compare the loudest 5% for the drops. "
+             "PSR and PLR show density: if they already match the references, a remaining loudness gap comes from peak level (the limiter ceiling), not from a lack of squashing.");
     return d;
 }
 

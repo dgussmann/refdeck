@@ -309,6 +309,42 @@ int main()
             std::printf ("    (phase located at: %s)\n", bars.c_str());
             check (bars == "bars 5-8", "report: out-of-phase bars located (5-8)", bars.empty() ? 0 : 1);
         }
+        {
+            // loudness diagnosis: build one reference profile, then mixes that differ only in the fields that matter
+            auto tone = sine (fs, 110.0, -12.0, 20.0);
+            std::vector<float> R3 (tone);
+            AudioProfile base; profileBuffer (tone.data(), R3.data(), (int64_t) tone.size(), fs, base, [] { return false; });
+            AudioProfile ref = base; ref.integrated = -8.3f; ref.truePeak = 0.6f; ref.plr = 8.9f; ref.psrMedian = 8.3f; ref.psrP10 = 7.1f; ref.psrP90 = 14.1f; ref.lra = 8.0f;
+            ref.stP95 = -6.6f; ref.stP10 = -15.4f;
+            std::vector<NamedProfile> rr { { "Ref", ref, 180.0 } };
+            auto loudRec = [&] (const AudioProfile& m, std::string& finding, std::string& act, std::string& prio)
+            {
+                auto doc = buildReport (m, rr, ReportOptions());
+                finding.clear(); act.clear(); prio.clear();
+                for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[2] == "Area")
+                    for (auto& r : b.rows) if (r[2] == "Loudness") { prio = r[1]; finding = r[3]; act = r[4]; }
+                return doc;
+            };
+            auto has = [] (const std::string& a, const char* b) { return a.find (b) != std::string::npos; };
+            std::string fi, ac, pr;
+            // 1) as dense as the reference, quieter only because the reference peaks higher -> no "trim the peaks", low priority
+            AudioProfile m1 = ref; m1.truePeak = -1.0f; m1.plr = 8.4f; m1.integrated = -9.4f; m1.psrMedian = 7.5f; m1.stP95 = -7.4f;
+            loudRec (m1, fi, ac, pr);
+            check (has (fi, "peak higher") && has (ac, "Don't add more clipping") && ! has (ac, "Trim the peaks") && pr == "Low", "report: loudness gap from ceiling is not blamed on density", 0);
+            // 2) genuinely less dense -> trim peaks at several stages
+            AudioProfile m2 = ref; m2.truePeak = 0.6f; m2.plr = 10.9f; m2.integrated = -10.3f; m2.psrMedian = 10.3f;
+            loudRec (m2, fi, ac, pr);
+            check (has (ac, "Trim the peaks") && ! has (ac, "Don't add more clipping") && pr == "Medium", "report: density shortfall gives peak-trimming advice", 0);
+            // 3) unused headroom -> raise the level
+            AudioProfile m3 = ref; m3.truePeak = -4.0f; m3.plr = 8.9f; m3.integrated = -12.9f;
+            loudRec (m3, fi, ac, pr);
+            check (has (ac, "Raise the level into the limiter"), "report: unused headroom is spotted", 0);
+            // 4) a true peak that displays as -1.0 is not flagged
+            auto d4 = buildReport (m1, rr, ReportOptions());
+            bool tpFlag = false;
+            for (auto& b : d4.blocks) for (auto& r : b.rows) if (r.size() > 2 && r[2] == "Peaks") tpFlag = true;
+            check (! tpFlag, "report: -1.0 dBTP is not flagged as over -1", 0);
+        }
         const auto pdf = documentToPdf (doc2);
         check (pdf.rfind ("%PDF-1.4", 0) == 0 && pdf.find ("%%EOF") != std::string::npos, "pdf: header and trailer", (double) pdf.size());
         const auto parts = documentToDocxParts (doc2);
