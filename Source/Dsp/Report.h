@@ -152,7 +152,8 @@ namespace reportdetail
                 timeParts.push_back (tp);
                 if (useBars())
                 {
-                    const int b1 = std::max (bar (r.a), lastBar + 1), b2 = bar (r.last);
+                    // a moment stands for a window around it: one that only grazes a bar line doesn't pull in the neighbouring bar
+                    const int b1 = std::max (bar (r.a + 0.5 * hop), lastBar + 1), b2 = std::max (b1, bar (r.last - 0.5 * hop));
                     if (b2 < b1) continue;
                     barParts.push_back (b1 == b2 ? std::to_string (b1) : std::to_string (b1) + "-" + std::to_string (b2));
                     lastBar = b2;

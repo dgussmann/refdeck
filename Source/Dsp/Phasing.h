@@ -71,6 +71,7 @@ public:
     {
         const size_t T = std::min (tracks.size(), blocks.size());
         ++frames; seconds += (double) hop() / fs;
+        const double tMid = songSeconds + 0.5 * N / fs;   // where in the song this window sits (its middle)
         const int nb = N / 2 + 1;
         re.assign (T, std::vector<double> ((size_t) nb)); im.assign (T, std::vector<double> ((size_t) nb));
         std::vector<std::array<double, kBands>> E (T);
@@ -108,8 +109,8 @@ public:
                     auto& ps = pair (tracks[i].id, tracks[j].id);
                     auto& st = ps.band[(size_t) b];
                     ++st.both; st.sep += sep; st.sum += sum;
-                    if (lossDb < -2.0) { ++st.cancel; st.cSep += sep; st.cSum += sum; if (st.times.size() < 20000) st.times.push_back (songSeconds); }
-                    else if (lossDb > 3.0) { ++st.stack; st.sSep += sep; st.sSum += sum; }
+                    if (lossDb < -2.0) { ++st.cancel; st.cSep += sep; st.cSum += sum; if (st.times.size() < 20000) st.times.push_back (tMid); }
+                    else if (lossDb > 3.0) { ++st.stack; st.sSep += sep; st.sSum += sum; if (st.sTimes.size() < 20000) st.sTimes.push_back (tMid); }
                 }
             }
         }
@@ -153,6 +154,7 @@ public:
                 const double peak = bestAbs / (2.0 * (broadHi - broadLo + 1));
                 if (peak < 0.3) continue;
                 ++ps.dbl;
+                if (ps.dblTimes.size() < 20000) ps.dblTimes.push_back (tMid);
                 if (ps.lags.size() < 4000) ps.lags.push_back ((float) (best * 1000.0 / fs));
                 if (bestVal < 0) ++ps.inverted;
             }
@@ -165,7 +167,7 @@ private:
     {
         int both = 0, cancel = 0, stack = 0;
         double sep = 0, sum = 0, cSep = 0, cSum = 0, sSep = 0, sSum = 0;
-        std::vector<double> times;
+        std::vector<double> times, sTimes;
     };
     struct PairStat
     {
@@ -173,6 +175,7 @@ private:
         std::array<BandStat, kBands> band;
         int bothBroad = 0, dbl = 0, inverted = 0;
         std::vector<float> lags;
+        std::vector<double> dblTimes;
     };
     PairStat& pair (uint64_t a, uint64_t b)
     {
@@ -198,7 +201,7 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
     Document d;
     auto nameOf = [&] (uint64_t id) { auto it = names.find (id); return it != names.end() && ! it->second.empty() ? it->second : std::string ("(unnamed track)"); };
     Locator loc; loc.host = true; loc.bpm = opt.bpm; loc.num = opt.timeSigNum; loc.den = opt.timeSigDen;
-    const double hopSec = (double) hop() / fs;
+    const double winSec = (double) N / fs;
     auto bandName = [&] (int b) { return hz (centre[b]) + " (" + octaveInfo (centre[b]).name + ")"; };
     auto ratioDb = [] (double sum, double sep) { return sep > 0 ? 10.0 * std::log10 (std::max (sum, 1e-30) / sep) : 0.0; };
 
@@ -238,7 +241,9 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
                 fix = "Keep one, or line them up: delay " + (lag > 0 ? B : A) + " by " + f (al, al < 1 ? 2 : 1) + " ms (Track Delay)" + (inv ? " and flip one's polarity" : "") + ", then set different levels.";
             }
             const double share = (double) ps.dbl / std::max (1, ps.bothBroad);
-            doubleRows.push_back ({ share * 10.0, { A + " + " + B, offset, inv ? "Opposite" : "Same", effect + " (" + pct (share) + " of the time both play).", fix } });
+            const auto w = loc.describe (ps.dblTimes, winSec, 3);
+            doubleRows.push_back ({ share * 10.0, { A + " + " + B, offset, inv ? "Opposite" : "Same", effect + " (" + pct (share) + " of the time both play).",
+                                                    w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars), fix } });
             doubled.push_back (key);
         }
         // flagged bands per pair, neighbouring bands merged into one row
@@ -269,7 +274,7 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
         {
             double worst = 0, share = 0; std::vector<double> times;
             for (auto& x : g) { worst = std::min (worst, x.db); share = std::max (share, x.share); const auto& tt = ps.band[(size_t) x.b].times; times.insert (times.end(), tt.begin(), tt.end()); }
-            const auto w = loc.describe (times, hopSec, 3);
+            const auto w = loc.describe (times, winSec, 3);
             const double fc = centre[g.front().b];
             std::string fix = fc < 180
                 ? "Flip the polarity of one of them (Utility: both phase buttons) and keep whichever sounds fuller. If it changes note by note, duck " + B + " under " + A + " with a sidechain compressor (3-6 dB, fast release) or high-pass the one that doesn't need this range."
@@ -279,9 +284,11 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
         }
         for (auto& g : groups (sf))
         {
-            double gain = 0, share = 0;
-            for (auto& x : g) { gain = std::max (gain, x.db); share = std::max (share, x.share); }
+            double gain = 0, share = 0; std::vector<double> times;
+            for (auto& x : g) { gain = std::max (gain, x.db); share = std::max (share, x.share); const auto& tt = ps.band[(size_t) x.b].sTimes; times.insert (times.end(), tt.begin(), tt.end()); }
+            const auto w = loc.describe (times, winSec, 3);
             stackRows.push_back ({ share * gain, { A + " + " + B, rangeName (g), f (gain, 1, true) + " dB", pct (share) + " of the time both play",
+                w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars),
                 "They hit the same range in phase, so their peaks add up and feed the limiter. Turn the less important one down, carve this range out of it, or move its hits off the other's." } });
         }
     }
@@ -294,7 +301,7 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
     {
         d.h1 ("Same sound on two tracks");
         d.para ("These pairs carry the same sound (for example the same sample on two tracks). Copies in phase double the peaks without adding tone; copies with a small offset or opposite polarity cancel parts of the spectrum.");
-        auto& t = d.table ({ "Tracks", "Offset", "Polarity", "Effect", "What to do" }, { 2.2f, 1.6f, 1.0f, 2.8f, 3.4f });
+        auto& t = d.table ({ "Tracks", "Offset", "Polarity", "Effect", "Where", "What to do" }, { 2.0f, 1.5f, 0.9f, 2.4f, 1.6f, 3.0f });
         for (auto& r : doubleRows) { t.rows.push_back (r.cells); t.rowStyle.push_back (0); }
     }
     if (! cancelRows.empty())
@@ -308,7 +315,7 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
     {
         d.h1 ("Tracks stacking up");
         d.para ("These pairs add up in phase in one range. That is fine for a deliberate layer, but stacked peaks make the master limiter work harder.");
-        auto& t = d.table ({ "Tracks", "Range", "Added when summed", "How often", "What to do" }, { 2.2f, 1.6f, 1.1f, 1.4f, 4.0f });
+        auto& t = d.table ({ "Tracks", "Range", "Added when summed", "How often", "Where", "What to do" }, { 2.2f, 1.6f, 1.1f, 1.4f, 1.6f, 3.6f });
         for (auto& r : stackRows) { t.rows.push_back (r.cells); t.rowStyle.push_back (0); }
     }
     d.small (std::string ("Each track is measured where its RefDeck Send sits (after its devices, as a mono sum of left and right). ") +

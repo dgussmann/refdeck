@@ -363,7 +363,7 @@ int main()
                 D[i] = -0.8f * C[i];                                                       // inverted copy, 2 dB quieter
                 E[i] = nd (rng) * 0.5f;                                                  // unrelated
             }
-            for (size_t i = 0; i < n; ++i) B[i] = i >= (size_t) off ? A[i - (size_t) off] : 0.0f;
+            for (size_t i = 0; i < n; ++i) { const double t = (double) i / fsP; B[i] = (i >= (size_t) off && t >= 4.0 && t < 12.0) ? A[i - (size_t) off] : 0.0f; }   // copy only in bars 3-6
             // give D its own broadband content so it isn't a pure copy of C
             for (size_t i = 0; i < n; ++i) D[i] += 0.15f * nd (rng);
             PhaseAnalyser pa; pa.prepare (fsP);
@@ -372,15 +372,17 @@ int main()
                 pa.addFrame ((double) s0 / fsP, tr, { A.data() + s0, B.data() + s0, C.data() + s0, D.data() + s0, E.data() + s0 });
             PhaseDocOptions po; po.bpm = 120; po.sendsConnected = 5;
             auto pd = pa.document (po);
-            std::string dbl, canc, all;
+            std::string dbl, canc, all, dblWhere;
             for (auto& b : pd.blocks) if (b.type == DocBlock::Table) for (auto& r : b.rows)
             {
                 all += r[0] + " | " + r[1] + " | " + r[2] + "\n";
-                if (b.header[1] == "Offset") dbl += r[0] + " " + r[1] + "; ";
+                if (b.header[1] == "Offset") { dbl += r[0] + " " + r[1] + "; "; dblWhere = r[4]; }
                 if (b.header[1] == "Range" && b.header[2] == "Lost when summed") canc += r[0] + " " + r[1] + " " + r[2] + "; ";
             }
             std::printf ("%s", all.c_str());
             check (dbl.find ("Snare A + Snare B") != std::string::npos && dbl.find ("1.0 ms") != std::string::npos, "phasing: doubled layer found with its 1 ms offset", 0);
+            std::printf ("    (doubled layer located at: %s)\n", dblWhere.c_str());
+            check (dblWhere == "bars 3-6", "phasing: doubled layer located in bars 3-6", 0);
             check (canc.find ("Sub + Bass") != std::string::npos && canc.find ("31 Hz to 125 Hz") != std::string::npos, "phasing: sub cancelled by the bass found in the low end", 0);
             check (all.find ("Pad") == std::string::npos, "phasing: unrelated track not flagged", 0);
         }
