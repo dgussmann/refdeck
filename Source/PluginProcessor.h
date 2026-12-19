@@ -9,6 +9,7 @@
 #include "Dsp/MusicalTime.h"
 #include "Dsp/Align.h"
 #include "ReportEngine.h"
+#include "PhaseEngine.h"
 
 namespace ParamIDs
 {
@@ -228,6 +229,7 @@ public:
 
     // ---- mix report: the mix is profiled while the host plays; references are profiled in the background ----
     ReportEngine reportEngine;
+    PhaseEngine phaseEngine;     // track-against-track phasing from RefDeck Send instances
     TrackAudioPtr getTrackAudio (const RefTrackPtr& t) { std::lock_guard<std::mutex> lk (trackLock); return t != nullptr ? t->audio : nullptr; }
 
 

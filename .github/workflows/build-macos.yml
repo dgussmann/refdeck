@@ -28,13 +28,17 @@ jobs:
         run: |
           DIST="dist/RefDeck"
           mkdir -p "$DIST"
-          ART="build/RefDeck_artefacts/Release"
-          cp -R "$ART"/VST3/*.vst3 "$DIST/"
-          cp -R "$ART"/AU/*.component "$DIST/"
+          for T in RefDeck RefDeckSend; do
+            ART="build/${T}_artefacts/Release"
+            cp -R "$ART"/VST3/*.vst3 "$DIST/"
+            cp -R "$ART"/AU/*.component "$DIST/"
+          done
+          cp -R packaging/RefDeckSetup "$DIST/"
           for b in "$DIST"/*.vst3 "$DIST"/*.component; do codesign --force --deep --sign - "$b"; done
+          ls -la "$DIST"
           cp packaging/Install.command packaging/HOW-TO-INSTALL.txt "$DIST/"
           chmod +x "$DIST/Install.command"
-          file "$DIST/RefDeck.vst3/Contents/MacOS/RefDeck"
+          file "$DIST/RefDeck.vst3/Contents/MacOS/RefDeck" "$DIST/RefDeck Send.vst3/Contents/MacOS/RefDeck Send"
           (cd dist && ditto -c -k --keepParent "RefDeck" "RefDeck-macOS-arm64.zip")
 
       - name: Validate Audio Unit
@@ -45,6 +49,7 @@ jobs:
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           sleep 3
           auval -v aufx Rfdk Dgsm | tail -3
+          auval -v aufx Rfds Dgsm | tail -3
 
       - uses: actions/upload-artifact@v4
         with:

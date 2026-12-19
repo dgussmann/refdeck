@@ -3,7 +3,7 @@
 #include "../Analyser.h"
 #include "../PluginProcessor.h"
 
-enum class Page { Spectrum = 0, Stereo, Correlation, Dynamics, Loudness, Playback, StereoImage, Report };
+enum class Page { Spectrum = 0, Stereo, Correlation, Dynamics, Loudness, Playback, StereoImage, Report, Phasing };
 enum class Layout { Single = 0, Dual, Layered };
 
 // What the listening filter currently passes, from the parameters

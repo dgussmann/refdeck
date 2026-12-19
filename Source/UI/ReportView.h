@@ -246,6 +246,22 @@ private:
         o.dateText = juce::Time::getCurrentTime().formatted ("%d %B %Y, %H:%M").toStdString();
         o.bpm = proc.getHostBpm(); o.timeSigNum = proc.getTimeSigNum(); o.timeSigDen = proc.getTimeSigDen();
         auto doc = std::make_shared<refdeck::Document> (refdeck::buildReport (mix, refs, o));
+        // track-against-track phasing, when RefDeck Sends are measuring: insert it before "About these measurements"
+        if (proc.phaseEngine.sends().size() >= 2)
+            if (auto ph = proc.phaseEngine.document())
+            {
+                std::vector<refdeck::DocBlock> add;
+                refdeck::DocBlock h; h.type = refdeck::DocBlock::Heading; h.text = "Track phasing (between tracks)"; add.push_back (h);
+                for (auto b : ph->blocks)
+                {
+                    if (b.type == refdeck::DocBlock::Title) continue;
+                    if (b.type == refdeck::DocBlock::Heading) b.type = refdeck::DocBlock::SubHeading;
+                    add.push_back (b);
+                }
+                auto& bl = doc->blocks;
+                auto at = std::find_if (bl.begin(), bl.end(), [] (const refdeck::DocBlock& x) { return x.type == refdeck::DocBlock::Heading && x.text == "About these measurements"; });
+                bl.insert (at, add.begin(), add.end());
+            }
         e.lastReport = doc;
         canvas.doc = doc;
         message = "Report created from " + Theme::formatTime (mix.seconds).upToFirstOccurrenceOf (".", false, false) + " of your mix and "

@@ -482,7 +482,8 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
                    "Find it by switching suspects to mono one at a time (Utility Width 0%) while watching the Correlation page. "
                    "Then keep that sound's body mono and its top wide: a side-only low cut at 2-3 kHz (an EQ in mid/side mode), or less width. "
                    "If the sound gets thinner or quieter in mono, its two sides cancel - use just one channel (Utility input Left or Right) and add width with a reverb send instead. "
-                   "For layered copies of the same sound, also try flipping one layer's polarity.";
+                   "For layered copies of the same sound, also try flipping one layer's polarity. "
+                   "Two separate tracks cancelling each other (kick against sub, doubled layers) don't show up here at all - check the Phasing page, which compares tracks with each other using RefDeck Send.";
             std::string whereTxt;
             if (! wheres.empty())
             {
@@ -493,7 +494,7 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
             }
             recs.push_back ({ lowBad ? 0 : 1, "Phase", "Parts of your mix go out of phase (correlation at its lowest moments): " + list + "." + whereTxt, act });
         }
-        else matches.push_back ("Phase: no band goes clearly out of phase.");
+        else matches.push_back ("Stereo phase: no band of the mix goes clearly out of phase between left and right (the Phasing page checks tracks against each other).");
     }
     const double dW = mix.widthHigh - WH.mean;
     if (dW >= 0.08)

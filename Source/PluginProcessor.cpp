@@ -48,6 +48,11 @@ RefDeckProcessor::RefDeckProcessor()
     reportEngine.getAudio = [this] (const RefTrackPtr& t) { return getTrackAudio (t); };
     reportEngine.getSampleRate = [this] { return currentRate.load(); };
     reportEngine.startThread (juce::Thread::Priority::low);
+    phaseEngine.getSampleRate = [this] { return currentRate.load(); };
+    phaseEngine.getBpm = [this] { return getHostBpm(); };
+    phaseEngine.getTimeSigNum = [this] { return getTimeSigNum(); };
+    phaseEngine.getTimeSigDen = [this] { return getTimeSigDen(); };
+    phaseEngine.startThread (juce::Thread::Priority::low);
     applyUserDefaults();  // your saved defaults; a recalled session overrides them in setStateInformation
     startTimer (700); // a new instance with no session state may load the default reference set
 
@@ -59,6 +64,7 @@ RefDeckProcessor::RefDeckProcessor()
 
 RefDeckProcessor::~RefDeckProcessor()
 {
+    phaseEngine.stopThread (3000);
     reportEngine.stopThread (4000);
     stopTimer();
     cancelPendingUpdate();

@@ -7,6 +7,8 @@
 #include "Dsp/MusicalTime.h"
 #include "Dsp/Align.h"
 #include "Dsp/DocExport.h"
+#include "Dsp/Phasing.h"
+#include "Bus/BusReader.h"
 #include <random>
 #include <cstdio>
 #include <vector>
@@ -344,6 +346,80 @@ int main()
             bool tpFlag = false;
             for (auto& b : d4.blocks) for (auto& r : b.rows) if (r.size() > 2 && r[2] == "Peaks") tpFlag = true;
             check (! tpFlag, "report: -1.0 dBTP is not flagged as over -1", 0);
+        }
+        {
+            // track-against-track phasing: a doubled noise layer offset by 1 ms, and a sub cancelled by an inverted, quieter copy
+            const double fsP = 48000.0, len = 20.0;
+            const size_t n = (size_t) (len * fsP);
+            std::mt19937 rng (7); std::normal_distribution<float> nd (0.0f, 0.1f);
+            std::vector<float> A (n), B (n), C (n), D (n), E (n);
+            const int off = (int) (0.001 * fsP);
+            for (size_t i = 0; i < n; ++i)
+            {
+                const double t = (double) i / fsP;
+                const float burst = std::fmod (t, 0.5) < 0.12 ? 1.0f : 0.0f;          // snare-like noise hits twice a second
+                A[i] = burst * nd (rng);
+                C[i] = 0.3f * (float) std::sin (2 * M_PI * 50.0 * t);
+                D[i] = -0.8f * C[i];                                                       // inverted copy, 2 dB quieter
+                E[i] = nd (rng) * 0.5f;                                                  // unrelated
+            }
+            for (size_t i = 0; i < n; ++i) B[i] = i >= (size_t) off ? A[i - (size_t) off] : 0.0f;
+            // give D its own broadband content so it isn't a pure copy of C
+            for (size_t i = 0; i < n; ++i) D[i] += 0.15f * nd (rng);
+            PhaseAnalyser pa; pa.prepare (fsP);
+            std::vector<PhaseTrack> tr { { 1, "Snare A", 0 }, { 2, "Snare B", 0 }, { 3, "Sub", 0 }, { 4, "Bass", 0 }, { 5, "Pad", 0 } };
+            for (size_t s0 = 0; s0 + (size_t) pa.frameSize() <= n; s0 += (size_t) pa.hop())
+                pa.addFrame ((double) s0 / fsP, tr, { A.data() + s0, B.data() + s0, C.data() + s0, D.data() + s0, E.data() + s0 });
+            PhaseDocOptions po; po.bpm = 120; po.sendsConnected = 5;
+            auto pd = pa.document (po);
+            std::string dbl, canc, all;
+            for (auto& b : pd.blocks) if (b.type == DocBlock::Table) for (auto& r : b.rows)
+            {
+                all += r[0] + " | " + r[1] + " | " + r[2] + "\n";
+                if (b.header[1] == "Offset") dbl += r[0] + " " + r[1] + "; ";
+                if (b.header[1] == "Range" && b.header[2] == "Lost when summed") canc += r[0] + " " + r[1] + " " + r[2] + "; ";
+            }
+            std::printf ("%s", all.c_str());
+            check (dbl.find ("Snare A + Snare B") != std::string::npos && dbl.find ("1.0 ms") != std::string::npos, "phasing: doubled layer found with its 1 ms offset", 0);
+            check (canc.find ("Sub + Bass") != std::string::npos && canc.find ("31 Hz to 125 Hz") != std::string::npos, "phasing: sub cancelled by the bass found in the low end", 0);
+            check (all.find ("Pad") == std::string::npos, "phasing: unrelated track not flagged", 0);
+        }
+        {
+            // send bus: two writers in blocks, the second joining later in the song; the reader must line them up
+            using namespace refdeck::bus;
+            Mapping map;
+            bool aligned = map.get() != nullptr, gotFrames = false;
+            if (map.get() != nullptr)
+            {
+                Writer w1 (map.get()), w2 (map.get());
+                w1.setName ("Kick", 0); w2.setName ("Bass", 0);
+                w1.claim(); w2.claim();
+                Reader rd (map.get());
+                rd.poll();
+                auto sig = [] (int64_t pos) { return (float) std::sin (0.001 * (double) pos) * 0.5f; };
+                std::vector<float> blk (512);
+                for (int64_t pos = 0; pos < 48000 * 3; pos += 512)
+                {
+                    for (int k = 0; k < 512; ++k) blk[(size_t) k] = sig (pos + k);
+                    w1.heartbeat (48000); w1.write (blk.data(), blk.data(), 512, pos);
+                    if (pos >= 48000) { w2.heartbeat (48000); w2.write (blk.data(), blk.data(), 512, pos); }
+                    if ((pos / 512) % 8 == 0)
+                    {
+                        rd.poll();
+                        rd.frames (4096, 2048, [&] (int64_t songPos, const std::vector<int>& idx, const std::vector<const float*>& p)
+                        {
+                            gotFrames = true;
+                            if (idx.size() != 2 || songPos < 48000) aligned = false;
+                            for (int k = 0; k < 4096; k += 97)
+                                if (std::abs (p[0][k] - sig (songPos + k)) > 1e-6f || std::abs (p[1][k] - sig (songPos + k)) > 1e-6f) aligned = false;
+                        });
+                    }
+                }
+                check (rd.track (w1.slotIndex()).name == "Kick" && rd.track (w2.slotIndex()).name == "Bass", "send bus: track names arrive", 0);
+            }
+            check (map.get() != nullptr, "send bus: shared memory opens", 0);
+            check (gotFrames && aligned, "send bus: tracks line up by song position", 0);
+            shm_unlink (refdeck::bus::kShmName);
         }
         const auto pdf = documentToPdf (doc2);
         check (pdf.rfind ("%PDF-1.4", 0) == 0 && pdf.find ("%%EOF") != std::string::npos, "pdf: header and trailer", (double) pdf.size());

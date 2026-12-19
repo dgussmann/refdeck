@@ -4,5 +4,15 @@ Quit Ableton first (Cmd+Q). Then in Terminal (change the path if needed):
 
   xattr -dr com.apple.quarantine ~/Downloads/"RefDeck" && ~/Downloads/"RefDeck"/Install.command
 
-Reopen Ableton: Plug-Ins > VST3 > dgussmann > RefDeck.
-Put it LAST on your Master track (after your limiter), so A is exactly what you're bouncing.
+This installs:
+  - RefDeck       (VST3 + AU): put it LAST on your Master track, after your limiter.
+  - RefDeck Send  (VST3 + AU): for the Phasing page - one at the end of each track you want to compare.
+  - RefDeckSetup  (Ableton Live script): places and removes RefDeck Send for you.
+
+Reopen Ableton and rescan plug-ins (Settings > Plug-Ins, Option-click Rescan).
+
+To let RefDeck place the sends in Live (one time):
+  Settings > Link, Tempo & MIDI > Control Surface: choose RefDeckSetup, Input: None, Output: None.
+  Then RefDeck > Phasing > Add sends to tracks. Remove sends takes them all off again.
+  Tip: if Live opens a window for every plug-in it loads, turn off the Plug-Ins setting that
+  opens plug-in windows automatically before adding the sends.
