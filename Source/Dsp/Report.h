@@ -45,12 +45,21 @@ struct Document
 
 struct NamedProfile { std::string name; AudioProfile profile; double lengthSec = 0; };
 
+// A finding measured elsewhere (the Phasing page) that should join the summary and recommendations.
+struct ReportFinding
+{
+    int priority = 2;                 // 0 high .. 2 low
+    std::string area, finding, action;
+    std::string whereIssue, whereBars, whereTimes;   // for the "Where in the song" table (empty: not located)
+};
+
 struct ReportOptions
 {
     float psrTarget = 8.0f;
     std::string mixName = "Your mix";
     std::string dateText;
     double bpm = 0; int timeSigNum = 4, timeSigDen = 4;   // to show problem moments as bars (0 = unknown)
+    std::vector<ReportFinding> extra;                     // e.g. track-against-track phasing
 };
 
 namespace reportdetail
@@ -324,7 +333,30 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
         act += ". Streaming services turn loud masters down anyway, so the extra level buys nothing there.";
         recs.push_back ({ dI >= 3.0 ? 0 : 1, "Loudness", "Your mix is " + f (dI) + " dB louder than " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS).", act });
     }
-    else matches.push_back ("Loudness: within 1 dB of " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS).");
+    else
+    {
+        // close, but quieter: say so when there is easy level left (headroom, or the references simply peak higher)
+        const double unused = std::max (0.0, -1.0 - (double) mix.truePeak);
+        const double refsAbove = std::max (0.0, TP.mean - std::max (-1.0, (double) mix.truePeak));
+        const double gain = std::max (unused, std::min (refsAbove, std::max (0.0, -0.3 - std::max (-1.0, (double) mix.truePeak))));
+        if (dI <= -0.5 && (unused >= 0.5 || refsAbove >= 0.5) && gain >= 0.3)
+        {
+            std::string finding = "Your mix is " + f (-dI) + " dB quieter than " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS), close to matching. ";
+            std::string act;
+            if (unused >= 0.5)
+            {
+                finding += "Your peaks stop at " + f (mix.truePeak) + " dBTP, so " + f (unused) + " dB is unused below -1 dBTP.";
+                act = "Raise the level into the limiter by about " + f (std::min (-dI, unused)) + " dB, until the true peak reaches -1 dBTP. No extra squashing is needed.";
+            }
+            else
+            {
+                finding += std::string (many ? "The references" : "The reference") + " peak higher (" + f (TP.mean, 1, true) + " dBTP on average vs your " + f (mix.truePeak, 1, true) + "), which accounts for the gap.";
+                act = "Optional, for a club or DJ version: a limiter ceiling of -0.5 to -0.3 dBTP gains about " + f (gain) + " dB with no extra squashing. Keep a -1 dBTP version for streaming.";
+            }
+            recs.push_back ({ 2, "Loudness", finding, act });
+        }
+        else matches.push_back ("Loudness: within 1 dB of " + refAvgName() + " (" + f (mix.integrated) + " vs " + f (I.mean) + " LUFS).");
+    }
 
     // ---- true peak ----
     if (mix.truePeak > -0.95f)   // -1.0 as displayed is fine
@@ -539,6 +571,15 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
             "Reduce stereo wideners and very wide reverbs; check the mix in mono." });
 
     // sort: priority, then the order found
+    for (const auto& x : opt.extra)
+    {
+        recs.push_back ({ x.priority, x.area, x.finding, x.action });
+        if (! x.whereIssue.empty() && ! (x.whereBars.empty() && x.whereTimes.empty()))
+        {
+            Where w; w.bars = x.whereBars; w.times = x.whereTimes.empty() ? x.whereBars : x.whereTimes; w.ranges = 1;
+            located.push_back ({ x.whereIssue, w });
+        }
+    }
     std::stable_sort (recs.begin(), recs.end(), [] (const Rec& a, const Rec& b) { return a.priority < b.priority; });
 
     // ================= document =================

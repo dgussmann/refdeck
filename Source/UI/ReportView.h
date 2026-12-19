@@ -245,6 +245,7 @@ private:
         o.psrTarget = getPsrTarget ? getPsrTarget() : 8.0f;
         o.dateText = juce::Time::getCurrentTime().formatted ("%d %B %Y, %H:%M").toStdString();
         o.bpm = proc.getHostBpm(); o.timeSigNum = proc.getTimeSigNum(); o.timeSigDen = proc.getTimeSigDen();
+        if (proc.phaseEngine.sends().size() >= 2) o.extra = proc.phaseEngine.findings();   // track phasing joins the summary
         auto doc = std::make_shared<refdeck::Document> (refdeck::buildReport (mix, refs, o));
         // track-against-track phasing, when RefDeck Sends are measuring: insert it before "About these measurements"
         if (proc.phaseEngine.sends().size() >= 2)

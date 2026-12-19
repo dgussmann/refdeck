@@ -160,7 +160,8 @@ public:
             }
     }
 
-    Document document (const PhaseDocOptions& opt) const;
+    // the page; `findings` (optional) receives the main problems for the mix report's summary and recommendations
+    Document document (const PhaseDocOptions& opt, std::vector<ReportFinding>* findings = nullptr) const;
 
 private:
     struct BandStat
@@ -195,7 +196,7 @@ private:
     long frames = 0; double seconds = 0;
 };
 
-inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
+inline Document PhaseAnalyser::document (const PhaseDocOptions& opt, std::vector<ReportFinding>* findings) const
 {
     using namespace reportdetail;
     Document d;
@@ -217,7 +218,7 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
     }
 
     // ---- tracks cancelling each other ----
-    struct Row { double score; std::vector<std::string> cells; };
+    struct Row { double score; std::vector<std::string> cells; ReportFinding rf; };
     std::vector<Row> cancelRows, stackRows, doubleRows;
     std::vector<std::pair<uint64_t, uint64_t>> doubled;
     for (const auto& [key, ps] : pairs)
@@ -242,8 +243,16 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
             }
             const double share = (double) ps.dbl / std::max (1, ps.bothBroad);
             const auto w = loc.describe (ps.dblTimes, winSec, 3);
+            ReportFinding rf;
+            rf.area = "Track phasing";
+            rf.priority = (inv || al < 0.05) ? 0 : 1;   // a doubled or inverted copy changes peaks / cancels outright; an offset copy comb-filters
+            rf.finding = A + " and " + B + " carry the same sound" + (al < 0.05 ? std::string (inv ? " in opposite polarity, so they cancel" : " in phase, adding about 6 dB of peak and no new tone")
+                                                                              : " " + f (al, al < 1 ? 2 : 1) + " ms apart, which comb-filters it") + " (" + pct (share) + " of the time both play).";
+            if (! w.empty()) rf.finding += " Heard " + Locator::at (w) + ".";
+            rf.action = fix;
+            rf.whereIssue = "Same sound on two tracks: " + A + " + " + B; rf.whereBars = w.bars; rf.whereTimes = w.times;
             doubleRows.push_back ({ share * 10.0, { A + " + " + B, offset, inv ? "Opposite" : "Same", effect + " (" + pct (share) + " of the time both play).",
-                                                    w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars), fix } });
+                                                    w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars), fix }, rf });
             doubled.push_back (key);
         }
         // flagged bands per pair, neighbouring bands merged into one row
@@ -279,21 +288,42 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt) const
             std::string fix = fc < 180
                 ? "Flip the polarity of one of them (Utility: both phase buttons) and keep whichever sounds fuller. If it changes note by note, duck " + B + " under " + A + " with a sidechain compressor (3-6 dB, fast release) or high-pass the one that doesn't need this range."
                 : "Usually overlapping layers: nudge one by a few milliseconds (Track Delay), try flipping its polarity, or cut this range by 2-4 dB on the less important one so only one owns it.";
+            ReportFinding rf;
+            rf.area = "Track phasing";
+            rf.priority = fc < 180 ? (worst <= -4.0 && share >= 0.25 ? 0 : 1) : 2;
+            rf.finding = A + " and " + B + " cancel each other in the " + rangeName (g) + " range: " + f (worst, 1, true) + " dB when summed, " + pct (share) + " of the time both play" +
+                         (fc < 180 ? std::string (" - lost weight and punch") : std::string (" - a hollow, phasey sound")) + ".";
+            if (! w.empty()) rf.finding += " Heard " + Locator::at (w) + ".";
+            rf.action = fix;
+            rf.whereIssue = "Cancelling: " + A + " + " + B + ", " + rangeName (g); rf.whereBars = w.bars; rf.whereTimes = w.times;
             cancelRows.push_back ({ share * -worst * (fc < 180 ? 2.0 : 1.0),
-                { A + " + " + B, rangeName (g), f (worst, 1, true) + " dB", pct (share) + " of the time both play", w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars), fix } });
+                { A + " + " + B, rangeName (g), f (worst, 1, true) + " dB", pct (share) + " of the time both play", w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars), fix }, rf });
         }
         for (auto& g : groups (sf))
         {
             double gain = 0, share = 0; std::vector<double> times;
             for (auto& x : g) { gain = std::max (gain, x.db); share = std::max (share, x.share); const auto& tt = ps.band[(size_t) x.b].sTimes; times.insert (times.end(), tt.begin(), tt.end()); }
             const auto w = loc.describe (times, winSec, 3);
+            const std::string fix = "They hit the same range in phase, so their peaks add up and feed the limiter. Turn the less important one down, carve this range out of it, or move its hits off the other's.";
+            ReportFinding rf;
+            rf.area = "Track phasing"; rf.priority = 2;
+            rf.finding = A + " and " + B + " stack up in phase in the " + rangeName (g) + " range (" + f (gain, 1, true) + " dB when summed, " + pct (share) + " of the time both play).";
+            if (! w.empty()) rf.finding += " Heard " + Locator::at (w) + ".";
+            rf.action = fix;
+            rf.whereIssue = "Stacking: " + A + " + " + B + ", " + rangeName (g); rf.whereBars = w.bars; rf.whereTimes = w.times;
             stackRows.push_back ({ share * gain, { A + " + " + B, rangeName (g), f (gain, 1, true) + " dB", pct (share) + " of the time both play",
-                w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars),
-                "They hit the same range in phase, so their peaks add up and feed the limiter. Turn the less important one down, carve this range out of it, or move its hits off the other's." } });
+                w.empty() ? "-" : (w.bars.empty() ? w.times : w.bars), fix }, rf });
         }
     }
     auto sortTop = [] (std::vector<Row>& v, size_t n) { std::sort (v.begin(), v.end(), [] (const Row& x, const Row& y) { return x.score > y.score; }); if (v.size() > n) v.resize (n); };
     sortTop (cancelRows, 15); sortTop (stackRows, 10); sortTop (doubleRows, 10);
+    if (findings)   // the strongest few go into the mix report's recommendations; the full lists stay on this page
+    {
+        findings->clear();
+        for (size_t i = 0; i < std::min<size_t> (doubleRows.size(), 5); ++i) findings->push_back (doubleRows[i].rf);
+        for (size_t i = 0; i < std::min<size_t> (cancelRows.size(), 5); ++i) findings->push_back (cancelRows[i].rf);
+        for (size_t i = 0; i < std::min<size_t> (stackRows.size(), 3); ++i) findings->push_back (stackRows[i].rf);
+    }
 
     if (cancelRows.empty() && doubleRows.empty() && stackRows.empty())
         d.para ("No pair of tracks noticeably cancels, doubles or stacks up. Nothing to fix here.");

@@ -23,6 +23,7 @@ public:
     void reset() { resetRequested.store (true); notify(); }
 
     std::shared_ptr<refdeck::Document> document() { const juce::ScopedLock sl (lock); return doc; }
+    std::vector<refdeck::ReportFinding> findings() { const juce::ScopedLock sl (lock); return found; }
 
     struct SendInfo { juce::String name; bool sending = false; };
     std::vector<SendInfo> sends() { const juce::ScopedLock sl (lock); return sendList; }
@@ -128,9 +129,10 @@ public:
                 o.timeSigDen = getTimeSigDen ? getTimeSigDen() : 4;
                 { const juce::ScopedLock sl (lock); o.sendsConnected = (int) sendList.size(); }
                 o.volumesKnown = volumesKnown;
-                auto d = std::make_shared<refdeck::Document> (analyser.document (o));
+                std::vector<refdeck::ReportFinding> fnd;
+                auto d = std::make_shared<refdeck::Document> (analyser.document (o, &fnd));
                 const juce::ScopedLock sl (lock);
-                doc = d;
+                doc = d; found = std::move (fnd);
             }
             wait (20);
         }
@@ -139,6 +141,7 @@ public:
 private:
     juce::CriticalSection lock;
     std::shared_ptr<refdeck::Document> doc;
+    std::vector<refdeck::ReportFinding> found;
     std::vector<SendInfo> sendList;
     juce::var status;
     std::atomic<bool> resetRequested { false }, busOk { false };

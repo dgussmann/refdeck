@@ -346,6 +346,30 @@ int main()
             bool tpFlag = false;
             for (auto& b : d4.blocks) for (auto& r : b.rows) if (r.size() > 2 && r[2] == "Peaks") tpFlag = true;
             check (! tpFlag, "report: -1.0 dBTP is not flagged as over -1", 0);
+            // 5) the user's case: 1.0 dB quieter, as dense, references peak at +0.6 -> a low-priority ceiling note, not "matching"
+            AudioProfile m5 = ref; m5.truePeak = -1.0f; m5.plr = 8.4f; m5.integrated = -9.27f; m5.psrMedian = 7.4f;
+            loudRec (m5, fi, ac, pr);
+            check (pr == "Low" && has (fi, "close to matching") && has (ac, "ceiling of -0.5 to -0.3"), "report: borderline loudness gap explains the ceiling", 0);
+            // 6) within 0.5 dB stays "matching"
+            AudioProfile m6 = m5; m6.integrated = -8.6f;
+            loudRec (m6, fi, ac, pr);
+            check (pr.empty(), "report: a 0.3 dB gap is not flagged", 0);
+            // 7) a finding from the Phasing page joins the summary, recommendations and the Where table
+            ReportOptions o7; o7.bpm = 120;
+            ReportFinding x; x.priority = 0; x.area = "Track phasing"; x.finding = "Bass A and Bass B carry the same sound in phase."; x.action = "Keep one.";
+            x.whereIssue = "Same sound on two tracks: Bass A + Bass B"; x.whereBars = "bars 25-52"; x.whereTimes = "0:48-1:44";
+            o7.extra.push_back (x);
+            auto d7 = buildReport (m6, rr, o7);
+            bool inSummary = false, firstRec = false, inWhere = false;
+            for (auto& b : d7.blocks)
+            {
+                if (b.type == DocBlock::Bullet && b.text == x.finding) inSummary = true;
+                if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[2] == "Area" && ! b.rows.empty() && b.rows[0][2] == "Track phasing" && b.rows[0][1] == "High") firstRec = true;
+                if (b.type == DocBlock::Table) for (auto& r : b.rows) if (r[0] == x.whereIssue && (r[1] == "bars 25-52" || r[1] == "0:48-1:44")) inWhere = true;
+            }
+            if (! (inSummary && firstRec && inWhere)) for (auto& b : d7.blocks) if (b.type == DocBlock::Table) for (auto& r : b.rows) std::printf ("    [%s | %s]\n", r[0].c_str(), r.size() > 2 ? r[2].c_str() : "");
+            std::printf ("    (summary %d, first rec %d, where %d)\n", inSummary, firstRec, inWhere);
+            check (inSummary && firstRec && inWhere, "report: track-phasing finding in summary, first recommendation, and Where table", 0);
         }
         {
             // track-against-track phasing: a doubled noise layer offset by 1 ms, and a sub cancelled by an inverted, quieter copy
@@ -383,6 +407,11 @@ int main()
             check (dbl.find ("Snare A + Snare B") != std::string::npos && dbl.find ("1.0 ms") != std::string::npos, "phasing: doubled layer found with its 1 ms offset", 0);
             std::printf ("    (doubled layer located at: %s)\n", dblWhere.c_str());
             check (dblWhere == "bars 3-6", "phasing: doubled layer located in bars 3-6", 0);
+            std::vector<ReportFinding> pf; pa.document (po, &pf);
+            bool dblHigh = false, subFound = false;
+            for (auto& x : pf) { if (x.priority == 1 && x.finding.find ("Snare A and Snare B") != std::string::npos && x.whereBars == "bars 3-6") dblHigh = true;
+                                 if (x.finding.find ("Sub and Bass cancel") != std::string::npos) subFound = true; }
+            check (dblHigh && subFound, "phasing: findings handed to the mix report (1 ms copy = medium, with bars)", (double) pf.size());
             check (canc.find ("Sub + Bass") != std::string::npos && canc.find ("31 Hz to 125 Hz") != std::string::npos, "phasing: sub cancelled by the bass found in the low end", 0);
             check (all.find ("Pad") == std::string::npos, "phasing: unrelated track not flagged", 0);
         }
