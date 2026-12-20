@@ -105,6 +105,7 @@ public:
                         const auto& t = reader.track (idx[k]);
                         if (muted.count (t.name) != 0) continue;            // a muted track can't cancel anything
                         if (groups.count (t.name) != 0) continue;           // a group is its tracks' sum: it would "double" each of them
+                        if (isPreName (t.name)) continue;                   // a Pre send is the same track before its devices
                         auto it = fader.find (t.name);
                         tracks.push_back ({ t.owner, t.name, it != fader.end() ? it->second : 0.0 });
                         blocks.push_back (ptr[k]);
@@ -136,8 +137,9 @@ public:
                     {
                         const auto& t = reader.track (i);
                         if (t.owner == 0 || names[(size_t) i].empty()) continue;
-                        auto it = parentOf.find (t.name);
-                        if (it != parentOf.end()) lanes->setMeta (names[(size_t) i], groups.count (t.name) != 0, it->second);
+                        const auto base = isPreName (t.name) ? t.name.substr (0, t.name.size() - 6) : t.name;
+                        auto it = parentOf.find (base);
+                        if (it != parentOf.end()) lanes->setMeta (names[(size_t) i], groups.count (base) != 0, it->second);
                     }
                 }
                 std::vector<SendInfo> list;
@@ -168,6 +170,8 @@ public:
         }
     }
 
+public:
+    static bool isPreName (const std::string& n) { return n.size() > 6 && n.compare (n.size() - 6, 6, " [pre]") == 0; }
 private:
     // unique lane names (two tracks can share a name in Live), in slot order
     static std::vector<std::string> laneNames (const refdeck::bus::Reader& reader)
@@ -206,7 +210,7 @@ private:
             if (start < t.base || start > end) start = t.base;      // first time, a gap, or the song jumped back
             if (start >= end) continue;
             // the send sits before the track's fader: apply the fader when the Live script reports it
-            const auto f = fader.find (t.name);
+            const auto f = fader.find (isPreName (t.name) ? t.name.substr (0, t.name.size() - 6) : t.name);
             const double g = f != fader.end() ? std::pow (10.0, f->second / 20.0) : 1.0;
             const auto& name = names[(size_t) i];
             const uint32_t colour = t.colour;

@@ -12,7 +12,15 @@ class LanesView : public juce::Component, public juce::SettableTooltipClient
 public:
     explicit LanesView (RefDeckProcessor& p) : proc (p)
     {
-        for (auto* b : { &addBtn, &removeBtn, &fitBtn, &followBtn, &recordBtn, &clearBtn, &levelBtn }) addAndMakeVisible (b);
+        for (auto* b : { &addBtn, &removeBtn, &fitBtn, &followBtn, &recordBtn, &clearBtn, &levelBtn, &beforeBtn }) addAndMakeVisible (b);
+        beforeBtn.setTooltip ("Keep a copy of what's captured now as 'before'. Make a change, play the same part again, and every lane shows the before as a faint line "
+                              "and lists what changed (loudness, peak, PSR, crest). Click again to drop the before");
+        beforeBtn.onClick = [this]
+        {
+            if (proc.laneStore.hasSnapshot()) proc.laneStore.clearSnapshot(); else proc.laneStore.snapshot();
+            updateBeforeLabel(); updateStats(); repaint();
+        };
+        updateBeforeLabel();
         levelBtn.setTooltip ("Contribution / Body / Peaks lanes: Tracks = every track (groups left out). Buses = group tracks and top-level tracks "
                              "(needs sends on the groups: Phasing page > Include groups, and the RefDeckSetup script running so RefDeck knows which tracks are groups)");
         levelBtn.onClick = [this] { busLevel = ! busLevel; levelBtn.setButtonText (busLevel ? "Level: Buses" : "Level: Tracks"); updateStats(); repaint(); };
@@ -53,7 +61,7 @@ public:
     // called by the editor's timer while the page is visible
     void tick()
     {
-        if (++refTick % 20 == 1) proc.requestReferenceLanes();
+        if (++refTick % 20 == 1) { proc.requestReferenceLanes(); updateBeforeLabel(); }
         refreshSourceMenus();
         const bool playing = proc.isHostPlaying();
         const double ph = proc.getHostTimeSec();
@@ -139,6 +147,11 @@ public:
             key (psrColour (T - 3, T), "denser", 80);
             g.setColour (juce::Colours::white.withAlpha (0.8f)); g.fillRect (r.removeFromLeft (16).withSizeKeepingCentre (12, 2));
             g.setColour (Theme::textDim); g.drawText ("sample peak", r.removeFromLeft (90).withTrimmedLeft (4), juce::Justification::centredLeft);
+            if (proc.laneStore.hasSnapshot())
+            {
+                g.setColour (Theme::filter); g.fillRect (r.removeFromLeft (16).withSizeKeepingCentre (12, 2));
+                g.setColour (Theme::textDim); g.drawText ("before", r.removeFromLeft (56).withTrimmedLeft (4), juce::Justification::centredLeft);
+            }
             g.drawText ("Shift-drag: select a stretch (stats and reference compare use it), click: clear. Wheel: zoom, drag: scroll",
                         r, juce::Justification::centredRight);
         }
@@ -154,8 +167,9 @@ public:
         for (auto* b : { &fitBtn, &followBtn }) { b->setBounds (row.removeFromLeft (w)); row.removeFromLeft (4); }
         row.removeFromLeft (8);
         targetBox.setBounds (row.removeFromLeft ((int) (w * 1.5f)));
-        clearBtn.setBounds (row.removeFromRight (w)); row.removeFromRight (4);
-        recordBtn.setBounds (row.removeFromRight (w));
+        clearBtn.setBounds (row.removeFromRight (w * 3 / 4)); row.removeFromRight (4);
+        recordBtn.setBounds (row.removeFromRight (w * 3 / 4)); row.removeFromRight (4);
+        beforeBtn.setBounds (row.removeFromRight (w * 5 / 4));
         layoutLanes();
     }
 
@@ -233,6 +247,12 @@ private:
         return rank >= 0 && rank < 7 ? juce::Colour (c[rank]) : juce::Colour (0xff5a6070);
     }
     bool hasSelection() const { return selEnd > selStart && selStart >= 0; }
+    void updateBeforeLabel()
+    {
+        const bool has = proc.laneStore.hasSnapshot();
+        beforeBtn.setButtonText (has ? "Drop before" : "Mark before");
+        beforeBtn.setColour (juce::TextButton::buttonColourId, has ? Theme::filter.withAlpha (0.45f) : Theme::panelHi);
+    }
     double rangeStart() const { return hasSelection() ? selStart : viewStart; }
     double rangeEnd() const { return hasSelection() ? selEnd : viewStart + viewLen; }
     refdeck::LaneLevel level() const { return busLevel ? refdeck::LaneLevel::Buses : refdeck::LaneLevel::Tracks; }
@@ -241,7 +261,7 @@ private:
     {
         std::unique_ptr<juce::ComboBox> box;
         juce::Rectangle<int> bounds, label, graph;
-        refdeck::LaneStats stats, refBest;      // refBest: the reference's loudest stretch as long as the range
+        refdeck::LaneStats stats, refBest, before, pre;   // before: the marked copy; pre: the track's Pre send      // refBest: the reference's loudest stretch as long as the range
         double refBestAt = -1;
         refdeck::LaneBreakdown totals;          // breakdown lanes: shares over the range
         std::vector<int> rank;                  // breakdown lanes: palette rank per participant (-1 = Others)
@@ -369,6 +389,8 @@ private:
             double off = 0;
             if (isRef (src)) if (auto t = proc.findTrackForLane (src)) off = proc.refLaneOffset (*t);
             l.stats = proc.laneStore.stats (src.toStdString(), a + off, b + off, psrTarget());
+            l.before = proc.laneStore.statsBefore (src.toStdString(), a, b, psrTarget());
+            l.pre = src.endsWith (" [pre]") ? refdeck::LaneStats() : proc.laneStore.stats ((src + " [pre]").toStdString(), a, b, psrTarget());
             if (isRef (src))
             {
                 l.refBestAt = proc.laneStore.loudestStretch (src.toStdString(), b - a);
@@ -442,6 +464,22 @@ private:
             }
             g.setColour (juce::Colours::white.withAlpha (0.85f));
             g.strokePath (peak, juce::PathStrokeType (1.2f));
+            if (! isRef (name) && proc.laneStore.hasSnapshot())
+            {
+                const auto bc = proc.laneStore.columnsBefore (name.toStdString(), viewStart, viewStart + viewLen, gr.getWidth());
+                juce::Path bs, bp; bool d1 = false, d2 = false;
+                for (int x = 0; x < (int) bc.size(); ++x)
+                {
+                    const auto& c = bc[(size_t) x];
+                    const float px = (float) (gr.getX() + x);
+                    if (! c.valid) { d1 = d2 = false; continue; }
+                    const float ys = yFor (c.shortTerm), yp = yFor (c.peakDb);
+                    if (! d1) { bs.startNewSubPath (px, ys); d1 = true; } else bs.lineTo (px, ys);
+                    if (! d2) { bp.startNewSubPath (px, yp); d2 = true; } else bp.lineTo (px, yp);
+                }
+                g.setColour (Theme::filter.withAlpha (0.95f)); g.strokePath (bs, juce::PathStrokeType (1.6f));
+                g.setColour (Theme::filter.withAlpha (0.55f)); g.strokePath (bp, juce::PathStrokeType (1.0f));
+            }
             bool any = false; for (auto& c : cols) any = any || c.valid;
             if (! any)
             {
@@ -484,6 +522,12 @@ private:
             line ("Peak " + Theme::formatDb (s.peakDb) + " dBFS   crest " + juce::String (s.crest, 1) + " dB");
             line ("PSR " + juce::String (s.psrMedian, 1) + " typical, " + juce::String (s.psrMin, 1) + " lowest", psrColour (s.psrMedian, T));
             line (juce::String (juce::roundToInt (s.pctAtTarget)) + "% of the time at PSR " + juce::String (juce::roundToInt (T)) + " or above", Theme::textDim);
+            if (l.before.valid)
+                line ("vs before: " + signedDb (s.loudness - l.before.loudness) + " LU, peak " + signedDb (s.peakDb - l.before.peakDb)
+                      + ", PSR " + signedDb (s.psrMedian - l.before.psrMedian), Theme::filter);
+            if (l.pre.valid)
+                line ("chain: peak " + signedDb (s.peakDb - l.pre.peakDb) + ", loudness " + signedDb (s.loudness - l.pre.loudness)
+                      + ", PSR " + signedDb (s.psrMedian - l.pre.psrMedian), Theme::cue);
             if (isRef (name) && mainStats.valid)
                 line ("vs Main: " + signedDb (s.loudness - mainStats.loudness) + " LU, PSR " + signedDb (s.psrMedian - mainStats.psrMedian), Theme::streamB);
             if (isRef (name) && l.refBestAt >= 0 && l.refBest.valid && hasSelection())
@@ -639,7 +683,7 @@ private:
     }
 
     RefDeckProcessor& proc;
-    juce::TextButton levelBtn { "Level: Tracks" };
+    juce::TextButton levelBtn { "Level: Tracks" }, beforeBtn { "Mark before" };
     refdeck::LaneStats mainStats;
     bool busLevel = false, selecting = false;
     double selStart = -1, selEnd = -1;

@@ -33,6 +33,9 @@ public:
     juce::String displayName() const { const juce::ScopedLock sl (nameLock); return userName.isNotEmpty() ? userName : hostName; }
     juce::String hostTrackName() const { const juce::ScopedLock sl (nameLock); return hostName; }
     void setUserName (const juce::String& n) { { const juce::ScopedLock sl (nameLock); userName = n.trim(); } pushName(); }
+    // Pre: this send sits first on the track, so RefDeck can compare the track before and after its devices
+    bool isPre() const { return pre.load(); }
+    void setPre (bool p) { pre.store (p); pushName(); }
     int slot() const { return writer.slotIndex(); }
     bool connected() const { return writer.connected(); }
     bool sending() const { return juce::Time::getMillisecondCounter() - lastSendMs.load() < 1000; }
@@ -80,6 +83,7 @@ public:
         juce::ValueTree v ("RefDeckSend");
         v.setProperty ("userName", displayName() == hostTrackName() ? juce::String() : userName, nullptr);
         v.setProperty ("hostName", hostTrackName(), nullptr);
+        v.setProperty ("pre", isPre(), nullptr);
         juce::MemoryOutputStream mo (dest, false); v.writeToStream (mo);
     }
     void setStateInformation (const void* data, int size) override
@@ -88,12 +92,14 @@ public:
         if (! v.isValid()) return;
         { const juce::ScopedLock sl (nameLock);
           userName = v.getProperty ("userName").toString();
-          if (hostName.isEmpty()) hostName = v.getProperty ("hostName").toString(); }
+          if (hostName.isEmpty()) hostName = v.getProperty ("hostName").toString();
+          pre.store ((bool) v.getProperty ("pre", false)); }
         pushName();
     }
 
 private:
-    void pushName() { writer.setName (displayName().toStdString(), colour); }
+    void pushName() { writer.setName ((displayName() + (isPre() ? " [pre]" : "")).toStdString(), colour); }
+    std::atomic<bool> pre { false };
 
     refdeck::bus::Mapping mapping;
     refdeck::bus::Writer writer;
@@ -117,7 +123,17 @@ public:
         nameEdit.setColour (juce::TextEditor::outlineColourId, kPanel.brighter (0.2f));
         nameEdit.onReturnKey = nameEdit.onFocusLost = [this] { proc.setUserName (nameEdit.getText() == proc.hostTrackName() ? juce::String() : nameEdit.getText()); };
         addAndMakeVisible (nameEdit);
-        setSize (360, 128);
+        preBtn.setClickingTogglesState (true);
+        preBtn.setToggleState (proc.isPre(), juce::dontSendNotification);
+        preBtn.setColour (juce::TextButton::buttonColourId, kPanel);
+        preBtn.setColour (juce::TextButton::buttonOnColourId, kWarn.withAlpha (0.6f));
+        preBtn.setTooltip ("Post (normal): last on the track, sends what the track plays.  Pre: put this send FIRST on the track - "
+                           "RefDeck's Lanes page then shows the track before and after its devices (what the chain does to peaks and density)");
+        auto label = [this] { preBtn.setButtonText (preBtn.getToggleState() ? "Pre (before devices)" : "Post (after devices)"); };
+        label();
+        preBtn.onClick = [this, label] { proc.setPre (preBtn.getToggleState()); label(); };
+        addAndMakeVisible (preBtn);
+        setSize (360, 160);
         startTimerHz (4);
     }
     void paint (juce::Graphics& g) override
@@ -131,12 +147,13 @@ public:
         if (! proc.connected()) { s = "Not connected: all 64 send slots are in use (or shared memory is unavailable)"; c = kWarn; }
         else if (proc.sending()) { s = "Sending to RefDeck (slot " + juce::String (proc.slot() + 1) + ")"; c = kGood; }
         else s = "Ready (slot " + juce::String (proc.slot() + 1) + ") - sends while the song plays";
-        g.setColour (c); g.fillEllipse (14.0f, 79.0f, 9.0f, 9.0f);
-        g.setColour (kText); g.drawFittedText (s, 30, 72, getWidth() - 44, 22, juce::Justification::centredLeft, 2);
+        g.setColour (kDim); g.drawText ("Position", 14, 70, 60, 24, juce::Justification::centredLeft);
+        g.setColour (c); g.fillEllipse (14.0f, 111.0f, 9.0f, 9.0f);
+        g.setColour (kText); g.drawFittedText (s, 30, 104, getWidth() - 44, 22, juce::Justification::centredLeft, 2);
         g.setColour (kDim); g.setFont (juce::FontOptions (11.0f));
-        g.drawFittedText ("Open RefDeck on the master: Phasing shows how this track interacts with the others, Lanes its loudness and punch over the song.", 14, 98, getWidth() - 28, 26, juce::Justification::centredLeft, 2);
+        g.drawFittedText ("Open RefDeck on the master: Phasing shows how this track interacts with the others, Lanes its loudness and punch over the song.", 14, 130, getWidth() - 28, 26, juce::Justification::centredLeft, 2);
     }
-    void resized() override { nameEdit.setBounds (64, 38, getWidth() - 78, 24); }
+    void resized() override { nameEdit.setBounds (64, 38, getWidth() - 78, 24); preBtn.setBounds (74, 70, 170, 24); }
 
 private:
     void timerCallback() override
@@ -147,6 +164,7 @@ private:
     }
     RefDeckSendProcessor& proc;
     juce::TextEditor nameEdit;
+    juce::TextButton preBtn;
 };
 
 juce::AudioProcessorEditor* RefDeckSendProcessor::createEditor() { return new RefDeckSendEditor (*this); }

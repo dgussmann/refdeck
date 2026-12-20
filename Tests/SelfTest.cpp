@@ -585,6 +585,38 @@ int main()
         st.clear();
         check (st.has ("Ref: A") && ! st.has ("Kick"), "lanes: Clear keeps the references", 0);
     }
+
+    {
+        // ---- lanes phase 3: hit crest, before/after, drum advice ----
+        const double fs = 48000;
+        const int N = (int) (fs * 8);
+        std::vector<float> soft ((size_t) N, 0.0f), hard ((size_t) N, 0.0f);
+        for (int i = 0; i < N; ++i)
+        {
+            const int ph = i % (int) (fs * 0.5);
+            const double x = ph < 9600 ? std::sin (2 * M_PI * 55 * ph / fs) * std::exp (-ph / 900.0) : 0.0;   // a short decaying kick
+            soft[(size_t) i] = (float) (0.9 * x);
+            hard[(size_t) i] = (float) std::tanh (12.0 * x) * 0.9f;                                       // the same, clipped hard
+        }
+        LaneStore st; LaneFrameBuilder a, b; a.prepare (fs); b.prepare (fs);
+        for (int p = 0; p + 512 <= N; p += 512)
+        {
+            a.push (soft.data() + p, nullptr, 512, p, [&] (int64_t i, const LaneFrame& f) { st.add ("Kick soft", i, f); });
+            b.push (hard.data() + p, nullptr, 512, p, [&] (int64_t i, const LaneFrame& f) { st.add ("Kick hard", i, f); });
+        }
+        const float cs = st.hitCrest ("Kick soft"), ch = st.hitCrest ("Kick hard");
+        check (cs > 10.0f, "lanes: hit crest of an unclipped kick (dB)", cs);
+        check (ch < 9.5f && ch < cs - 3.0f, "lanes: hit crest of a hard-clipped kick (dB)", ch);
+        check (isKickOrSnareName ("8 Kicks") && isKickOrSnareName ("9 Snare 1") && ! isKickOrSnareName ("29 Mid Bass"), "report: kick / snare tracks recognised by name", 0);
+
+        st.snapshot();
+        LaneFrame louder; louder.valid = true; louder.peak = 0.99f; louder.energyK = 0.5f; louder.energy = 0.25f;
+        for (int i = 0; i < 80; ++i) st.add ("Kick soft", i, louder);
+        auto now = st.stats ("Kick soft", 0, 8, 8), was = st.statsBefore ("Kick soft", 0, 8, 8);
+        check (st.hasSnapshot() && was.valid && now.loudness > was.loudness + 3.0f, "lanes: before stays as it was while the lane changes", now.loudness - was.loudness);
+        LaneStore st2; st2.deserialise (st.serialise());
+        check (st2.hasSnapshot() && std::abs (st2.statsBefore ("Kick soft", 0, 8, 8).loudness - was.loudness) < 1e-3f, "lanes: before saved with the set", 0);
+    }
     std::printf ("\n%s (%d failure%s)\n", failures ? "SELF-TEST FAILED" : "ALL TESTS PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

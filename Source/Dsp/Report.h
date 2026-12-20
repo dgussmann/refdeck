@@ -6,6 +6,7 @@
 
 #include "Profile.h"
 #include "MusicalTime.h"
+#include <cctype>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -60,7 +61,17 @@ struct ReportOptions
     std::string dateText;
     double bpm = 0; int timeSigNum = 4, timeSigDen = 4;   // to show problem moments as bars (0 = unknown)
     std::vector<ReportFinding> extra;                     // e.g. track-against-track phasing
+    // crest factor of each drum track's hits, from RefDeck Send (Lanes page); empty = not measured
+    std::vector<std::pair<std::string, float>> drumHitCrest;
 };
+
+// tracks whose name says they're a kick or a snare / clap (the ones the loudness advice would clip)
+inline bool isKickOrSnareName (std::string n)
+{
+    for (auto& c : n) c = (char) std::tolower ((unsigned char) c);
+    for (const char* k : { "kick", "kik", "bd ", "snare", "snr", "clap", "rim" }) if (n.find (k) != std::string::npos) return true;
+    return false;
+}
 
 namespace reportdetail
 {
@@ -286,9 +297,27 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
         if (density >= 0.5)
         {
             causes.push_back ("your hits stick out further above the body than " + refPoss() + " (PLR " + f (mix.plr) + " vs " + f (PLR.mean) + " LU)");
-            steps.push_back ("Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, "
-                             "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "
-                             "Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
+            // with RefDeck Send on the drums, check whether they're already clipped before telling you to clip them
+            std::vector<std::pair<std::string, float>> hard, soft;
+            for (auto& [n, c] : opt.drumHitCrest) if (c > 0) (c <= 9.5f ? hard : soft).push_back ({ n, c });
+            auto list = [&] (const std::vector<std::pair<std::string, float>>& v)
+            {
+                std::string s; for (size_t i = 0; i < v.size() && i < 4; ++i) s += (i ? ", " : "") + v[i].first + " " + f (v[i].second) + " dB"; return s;
+            };
+            if (! hard.empty() && soft.empty())
+                steps.push_back ("Your kick and snare tracks are already clipped hard (crest factor of their hits: " + list (hard) + "; unprocessed drums read about 12-18 dB), "
+                                 "so more clipping there would only add distortion. Make the mix denser by raising what plays between the hits instead: sustain and saturation on the mid bass, "
+                                 "a shorter sidechain release, a sustained layer or louder atmos in the drops (the Lanes page's Body lane shows what fills the gaps). "
+                                 "If peaks still need trimming, use a clipper of about 1-2 dB on the master before the limiter. Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
+            else if (! soft.empty())
+                steps.push_back ("Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on " + list (soft) + " (crest factor of their hits; "
+                                 + (hard.empty() ? std::string() : list (hard) + " are already clipped hard, leave those; ") + "a clipped drum reads about 6-9 dB), at most 1 dB on the drum bus, "
+                                 "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "
+                                 "Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
+            else
+                steps.push_back ("Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, "
+                                 "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "
+                                 "Stop when the typical PSR reaches about " + f (PSR.mean) + " dB. (With RefDeck Send on the drum tracks, RefDeck checks first whether they're already clipped.)");
         }
         if (refsAbove >= 0.5)
         {

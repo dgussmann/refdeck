@@ -435,6 +435,9 @@ private:
         o.dateText = juce::Time::getCurrentTime().formatted ("%d %B %Y, %H:%M").toStdString();
         o.bpm = proc.getHostBpm(); o.timeSigNum = proc.getTimeSigNum(); o.timeSigDen = proc.getTimeSigDen();
         if (proc.phaseEngine.sends().size() >= 2) o.extra = proc.phaseEngine.findings();   // track phasing joins the summary
+        for (auto& i : proc.laneStore.list())                                                // are the drums already clipped?
+            if (! i.isMain && ! i.isRef && ! i.isGroup && refdeck::isKickOrSnareName (i.name) && i.name.find (" [pre]") == std::string::npos)
+                if (const float c = proc.laneStore.hitCrest (i.name); c > 0) o.drumHitCrest.push_back ({ i.name, c });
         auto doc = std::make_shared<refdeck::Document> (refdeck::buildReport (mix, refs, o));
         // track-against-track phasing, when RefDeck Sends are measuring: insert it before "About these measurements"
         if (proc.phaseEngine.sends().size() >= 2)
