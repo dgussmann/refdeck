@@ -521,6 +521,16 @@ int main()
         check (ss.valid && ss.bandShare[0] > 0.9f, "lanes: 40 Hz energy lands in the sub band", ss.bandShare[0]);
         check (! store.stats ("Sub", 0, 9.9, 8).valid, "lanes: nothing recorded before the song position", 0);
 
+        // a part that falls silent must not read as PSR 0 (peak and loudness both at the floor)
+        LaneFrameBuilder bq; bq.prepare (fs);
+        auto hit = sine (fs, 1000.0, -10.0, 2.0); hit.resize (hit.size() * 4, 0.0f);
+        for (size_t p = 0; p + 512 <= hit.size(); p += 512)
+            bq.push (hit.data() + p, nullptr, 512, (int64_t) p + 960000, [&] (int64_t i, const LaneFrame& f) { store.add ("Gap", i, f); });
+        auto sg = store.stats ("Gap", 20, 28, 8);
+        check (sg.valid && sg.psrMin > -0.5f && sg.psrMin < 1.0f && sg.seconds > 7.0, "lanes: silence leaves PSR out (lowest = the tone's 0 dB)", sg.psrMin);
+        auto cg = store.columns ("Gap", 26.5, 27.5, 4);
+        check (! cg[2].valid, "lanes: silent stretch draws nothing", 0);
+
         // round trip
         LaneStore copy;
         check (copy.deserialise (store.serialise()) && std::abs (copy.stats ("Main", 0, 12, 8).loudness - st.loudness) < 1e-4f,

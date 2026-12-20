@@ -392,7 +392,8 @@ private:
             if (k > i - 4) { eM += f.energyK; ++nM; }
         }
         if (nM >= 3) { w.mOk = true; w.mEnergy = eM / nM; w.momentary = energyToLufs (w.mEnergy); }
-        if (nS >= 20)
+        // silence (a track between its hits, a muted part): no loudness to speak of, so no PSR either
+        if (nS >= 20 && energyToLufs (eS / nS) > -70.0f && gainToDb (pk) > -80.0f)
         {
             w.ok = true;
             w.shortTerm = energyToLufs (eS / nS);
