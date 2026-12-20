@@ -1538,3 +1538,49 @@ void RefDeckProcessor::clearLanes()
 {
     laneStore.clear();
 }
+
+void RefDeckProcessor::requestReferenceLanes()
+{
+    for (auto& t : getTracksSnapshot())
+    {
+        if (t->state.load() != RefTrack::Ready) continue;
+        auto audio = getTrackAudio (t);
+        if (audio == nullptr || audio->length <= 0 || audio->l == nullptr) continue;
+        const auto name = refLaneName (*t);
+        auto it = refLaneDone.find (name);
+        if (it != refLaneDone.end() && it->second == audio->length && laneStore.has (name.toStdString())) continue;
+        refLaneDone[name] = audio->length;
+        const double rate = t->rate;
+        loader.addJob ([this, audio, rate, key = name.toStdString()]
+        {
+            refdeck::LaneFrameBuilder b;
+            b.prepare (rate);
+            std::vector<refdeck::LaneFrame> frames;
+            const juce::int64 n = audio->length;
+            const float* R = audio->r != nullptr ? audio->r : audio->l;
+            for (juce::int64 p = 0; p < n; p += 4096)
+            {
+                const int len = (int) std::min<juce::int64> (4096, n - p);
+                b.push (audio->l + p, R + p, len, p, [&frames] (juce::int64 idx, const refdeck::LaneFrame& f)
+                {
+                    if (idx < 0 || idx >= refdeck::kLaneMaxFrames) return;
+                    if ((juce::int64) frames.size() <= idx) frames.resize ((size_t) idx + 1);
+                    frames[(size_t) idx] = f;
+                });
+            }
+            laneStore.setReference (key, std::move (frames));
+        });
+    }
+}
+
+RefTrackPtr RefDeckProcessor::findTrackForLane (const juce::String& laneName)
+{
+    for (auto& t : getTracksSnapshot()) if (refLaneName (*t) == laneName) return t;
+    return nullptr;
+}
+
+double RefDeckProcessor::refLaneOffset (const RefTrack& t)
+{
+    const double start = t.useGlobalSync.load() ? syncStartSec.load() : t.syncStartSec.load();
+    return t.cueSec.load() - start + nudgeMs.load() * 0.001;
+}

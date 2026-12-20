@@ -536,6 +536,55 @@ int main()
         check (copy.deserialise (store.serialise()) && std::abs (copy.stats ("Main", 0, 12, 8).loudness - st.loudness) < 1e-4f,
                "lanes: save and load", (double) store.serialise().size());
     }
+
+    {
+        // ---- lanes phase 2: who makes up the main output ----
+        const double fs = 48000;
+        const int N = (int) (fs * 12);
+        std::vector<float> kick ((size_t) N, 0.0f), pad ((size_t) N), mixL ((size_t) N);
+        for (int i = 0; i < N; ++i)
+        {
+            const int ph = i % (int) (fs * 0.5);                      // a kick every half second
+            kick[(size_t) i] = ph < 4800 ? (float) (0.9 * std::sin (2 * M_PI * 60 * ph / fs) * std::exp (-ph / 1500.0)) : 0.0f;
+            pad[(size_t) i] = (float) (0.12 * std::sin (2 * M_PI * 440 * i / fs));
+            mixL[(size_t) i] = kick[(size_t) i] + pad[(size_t) i];
+        }
+        LaneStore st;
+        LaneFrameBuilder bm, bk, bp, bg; bm.prepare (fs); bk.prepare (fs); bp.prepare (fs); bg.prepare (fs);
+        for (int p = 0; p + 512 <= N; p += 512)
+        {
+            bm.push (mixL.data() + p, mixL.data() + p, 512, p, [&] (int64_t i, const LaneFrame& f) { st.add ("Main", i, f, 0, true); });
+            bk.push (kick.data() + p, nullptr, 512, p, [&] (int64_t i, const LaneFrame& f) { st.add ("Kick", i, f); });
+            bp.push (pad.data() + p, nullptr, 512, p, [&] (int64_t i, const LaneFrame& f) { st.add ("Pad", i, f); });
+            bg.push (mixL.data() + p, nullptr, 512, p, [&] (int64_t i, const LaneFrame& f) { st.add ("Group", i, f); });
+        }
+        st.setMeta ("Group", true, ""); st.setMeta ("Kick", false, "Group"); st.setMeta ("Pad", false, "Group");
+        auto idx = [] (const LaneBreakdown& b, const char* n) { for (size_t k = 0; k < b.names.size(); ++k) if (b.names[k] == n) return (int) k; return -1; };
+        auto pk = st.breakdown (1, 12, 50, LaneBreakdownMode::Peaks, LaneLevel::Tracks);
+        check (pk.names.size() == 2 && pk.framesUsed > 10 && pk.total[(size_t) idx (pk, "Kick")] > 0.95f, "lanes: the kick owns the hits", pk.total[(size_t) idx (pk, "Kick")]);
+        auto bd = st.breakdown (1, 12, 50, LaneBreakdownMode::Body, LaneLevel::Tracks);
+        check (bd.framesUsed > 10 && bd.total[(size_t) idx (bd, "Pad")] > 0.8f, "lanes: the pad fills between the hits", bd.total[(size_t) idx (bd, "Pad")]);
+        auto ct = st.breakdown (1, 12, 50, LaneBreakdownMode::Contribution, LaneLevel::Tracks);
+        check (std::abs (ct.total[0] + ct.total[1] - 1.0f) < 1e-4f && ct.cols[10].valid, "lanes: contribution shares add up to 100%", ct.total[0] + ct.total[1]);
+        auto bu = st.breakdown (1, 12, 50, LaneBreakdownMode::Contribution, LaneLevel::Buses);
+        check (bu.names.size() == 1 && bu.names[0] == "Group", "lanes: bus level shows the group, not its tracks", (double) bu.names.size());
+        LaneStore e2; e2.add ("Kick", 5, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true });
+        check (e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).needsMain && e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).framesUsed == 0,
+               "lanes: peaks need the main output", 0);
+        // loudest stretch, and references kept out of saving and clearing
+        std::vector<LaneFrame> ref (600);
+        for (int i = 0; i < 600; ++i) { ref[(size_t) i].valid = true; ref[(size_t) i].peak = 0.5f; ref[(size_t) i].energyK = i >= 300 && i < 380 ? 0.2f : 0.02f; }
+        st.setReference ("Ref: A", ref);
+        const double ls = st.loudestStretch ("Ref: A", 8.0);
+        check (std::abs (ls - 30.0) < 0.15, "lanes: loudest 8 s of a reference found (s)", ls);
+        LaneStore st2; st2.deserialise (st.serialise());
+        check (! st2.has ("Ref: A") && st2.has ("Kick"), "lanes: references aren't saved with the set", 0);
+        LaneStore st3; st3.deserialise (st.serialise());
+        auto m3 = st3.list(); bool grp = false; for (auto& i : m3) if (i.name == "Group") grp = i.isGroup;
+        check (grp, "lanes: group membership saved", 0);
+        st.clear();
+        check (st.has ("Ref: A") && ! st.has ("Kick"), "lanes: Clear keeps the references", 0);
+    }
     std::printf ("\n%s (%d failure%s)\n", failures ? "SELF-TEST FAILED" : "ALL TESTS PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

@@ -233,6 +233,11 @@ public:
     refdeck::LaneStore laneStore;  // Lanes page: whole-song loudness timelines of the main output and each send
     juce::StringArray laneSources; // Lanes page: what each lane shows (message thread; saved with the set)
     void clearLanes();
+    // Lanes page, references: frames computed from each loaded reference file in the background ("Ref: <name>")
+    static juce::String refLaneName (const RefTrack& t) { return "Ref: " + t.name; }
+    void requestReferenceLanes();
+    RefTrackPtr findTrackForLane (const juce::String& laneName);
+    double refLaneOffset (const RefTrack& t);   // reference seconds = song seconds + this (as Sync mode plays it)
     TrackAudioPtr getTrackAudio (const RefTrackPtr& t) { std::lock_guard<std::mutex> lk (trackLock); return t != nullptr ? t->audio : nullptr; }
 
 
@@ -290,6 +295,7 @@ private:
     juce::AbstractFifo mainLaneFifo { 1024 };
     std::array<std::pair<juce::int64, refdeck::LaneFrame>, 1024> mainLaneBuf;
     void drainMainLanes (refdeck::LaneStore& store);
+    std::map<juce::String, juce::int64> refLaneDone;   // lane name -> length it was computed for (message thread)
     juce::String lanesId;                 // names the file the lanes are kept in between sessions
     uint64_t lanesSavedGen = 0;
     juce::File lanesFile() const;

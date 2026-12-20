@@ -174,11 +174,30 @@ struct LaneStats
     float bandShare[kLaneBands] {};
 };
 
+// Who makes up the main output: per screen column, each track's share of the loudness energy (Contribution),
+// of the energy between the hits (Body), or which track owns the hits that reach the top of the main output (Peaks).
+enum class LaneBreakdownMode { Contribution = 0, Body, Peaks };
+enum class LaneLevel { Tracks = 0, Buses };   // Tracks: every track, groups left out; Buses: groups and top-level tracks
+
+struct LaneBreakdown
+{
+    std::vector<std::string> names;          // participating lanes
+    std::vector<uint32_t> colours;
+    struct Col { bool valid = false; std::vector<float> share; };   // per name, sums to 1 (Peaks: share of the hits)
+    std::vector<Col> cols;
+    std::vector<float> total;                // per name over the whole range
+    int framesUsed = 0;                      // frames that counted (Peaks: hits; Body: frames between hits)
+    bool needsMain = false;                  // Body / Peaks need the main output captured
+};
+
 struct Lane
 {
     std::string name;
     uint32_t colour = 0;
     bool isMain = false;
+    bool isGroup = false;        // a Live group track (carries its tracks' sum)
+    bool isRef = false;          // a reference file: its own timeline, not saved (recomputed from the file)
+    std::string parent;          // the group a track sits in ("" = top level)
     int64_t lastUpdateMs = 0;
     std::vector<LaneFrame> frames;      // index = song position / 100 ms
 };
@@ -202,11 +221,34 @@ public:
         ++generation;
     }
 
-    void clear() { std::lock_guard<std::mutex> lk (m); lanes.clear(); ++generation; }
+    void setMeta (const std::string& name, bool isGroup, const std::string& parent)
+    {
+        std::lock_guard<std::mutex> lk (m);
+        auto it = lanes.find (name);
+        if (it == lanes.end() || (it->second.isGroup == isGroup && it->second.parent == parent)) return;
+        it->second.isGroup = isGroup; it->second.parent = parent; ++generation;
+    }
+
+    // a reference file's frames, replacing any earlier ones for that name
+    void setReference (const std::string& name, std::vector<LaneFrame> frames)
+    {
+        std::lock_guard<std::mutex> lk (m);
+        auto& l = lanes[name];
+        l.name = name; l.isRef = true; l.frames = std::move (frames);
+        ++generation;
+    }
+    bool has (const std::string& name) const { std::lock_guard<std::mutex> lk (m); return lanes.count (name) != 0; }
+
+    void clear()   // keeps the references (they come from the files, not from playing the song)
+    {
+        std::lock_guard<std::mutex> lk (m);
+        for (auto it = lanes.begin(); it != lanes.end();) it = it->second.isRef ? std::next (it) : lanes.erase (it);
+        ++generation;
+    }
     void remove (const std::string& name) { std::lock_guard<std::mutex> lk (m); lanes.erase (name); ++generation; }
     uint64_t gen() const { std::lock_guard<std::mutex> lk (m); return generation; }
 
-    struct Info { std::string name; uint32_t colour = 0; bool isMain = false; int64_t lastUpdateMs = 0; double capturedSec = 0; };
+    struct Info { std::string name; uint32_t colour = 0; bool isMain = false; int64_t lastUpdateMs = 0; double capturedSec = 0; bool isGroup = false, isRef = false; std::string parent; };
     std::vector<Info> list() const
     {
         std::lock_guard<std::mutex> lk (m);
@@ -214,7 +256,7 @@ public:
         for (auto& [k, l] : lanes)
         {
             int n = 0; for (auto& f : l.frames) n += f.valid ? 1 : 0;
-            v.push_back ({ l.name, l.colour, l.isMain, l.lastUpdateMs, n * kLaneHopSec });
+            v.push_back ({ l.name, l.colour, l.isMain, l.lastUpdateMs, n * kLaneHopSec, l.isGroup, l.isRef, l.parent });
         }
         return v;
     }
@@ -224,7 +266,7 @@ public:
     {
         std::lock_guard<std::mutex> lk (m);
         size_t n = 0;
-        for (auto& [k, l] : lanes) for (size_t i = l.frames.size(); i > n; --i) if (l.frames[i - 1].valid) { n = i; break; }
+        for (auto& [k, l] : lanes) if (! l.isRef) for (size_t i = l.frames.size(); i > n; --i) if (l.frames[i - 1].valid) { n = i; break; }
         return n * kLaneHopSec;
     }
 
@@ -323,19 +365,130 @@ public:
         return s;
     }
 
+    // ---- who makes up the main output ----
+    LaneBreakdown breakdown (double t0, double t1, int px, LaneBreakdownMode mode, LaneLevel level) const
+    {
+        LaneBreakdown out;
+        px = std::max (1, px);
+        out.cols.resize ((size_t) px);
+        out.needsMain = mode != LaneBreakdownMode::Contribution;
+        std::lock_guard<std::mutex> lk (m);
+        std::vector<const Lane*> part;
+        const Lane* mainLane = nullptr;
+        for (auto& [k, l] : lanes)
+        {
+            if (l.isRef) continue;
+            if (l.isMain) { mainLane = &l; continue; }
+            const bool use = level == LaneLevel::Tracks ? ! l.isGroup : (l.isGroup || l.parent.empty());
+            if (use) part.push_back (&l);
+        }
+        for (auto* l : part) { out.names.push_back (l->name); out.colours.push_back (l->colour); }
+        const size_t P = part.size();
+        out.total.assign (P, 0.0f);
+        for (auto& c : out.cols) c.share.assign (P, 0.0f);
+        if (P == 0 || t1 <= t0) return out;
+        if (out.needsMain && mainLane == nullptr) return out;
+
+        const int64_t i0 = std::max<int64_t> (0, (int64_t) std::floor (t0 / kLaneHopSec));
+        const int64_t i1 = std::min<int64_t> (kLaneMaxFrames, (int64_t) std::ceil (t1 / kLaneHopSec));
+        if (i1 <= i0) return out;
+        // hits on the main output: a frame within 1 dB of the loudest peak in the surrounding 3 s; between the hits:
+        // more than 3 dB below it
+        std::vector<int8_t> kind ((size_t) (i1 - i0), 0);   // 1 = hit, -1 = between hits, 0 = neither / not captured
+        if (mainLane != nullptr)
+        {
+            const auto& mf = mainLane->frames;
+            const int64_t M = (int64_t) mf.size();
+            for (int64_t i = i0; i < i1; ++i)
+            {
+                if (i >= M || ! mf[(size_t) i].valid || mf[(size_t) i].peak <= 0) continue;
+                float wmax = 0;
+                for (int64_t k = std::max<int64_t> (0, i - 15); k <= std::min (M - 1, i + 15); ++k) if (mf[(size_t) k].valid) wmax = std::max (wmax, mf[(size_t) k].peak);
+                const float r = mf[(size_t) i].peak / std::max (1e-9f, wmax);
+                kind[(size_t) (i - i0)] = r >= 0.891f ? 1 : (r < 0.708f ? -1 : 0);
+            }
+        }
+        std::vector<double> tot (P, 0.0), acc (P);
+        for (int x = 0; x < px; ++x)
+        {
+            const double a = t0 + (t1 - t0) * x / px, b = t0 + (t1 - t0) * (x + 1) / px;
+            int64_t c0 = std::max (i0, (int64_t) std::floor (a / kLaneHopSec)), c1 = std::min (i1, (int64_t) std::ceil (b / kLaneHopSec));
+            if (c1 <= c0) c1 = std::min (i1, c0 + 1);
+            std::fill (acc.begin(), acc.end(), 0.0);
+            double sum = 0;
+            for (int64_t i = c0; i < c1; ++i)
+            {
+                const int8_t k = kind[(size_t) (i - i0)];
+                if (mode == LaneBreakdownMode::Body && k != -1) continue;
+                if (mode == LaneBreakdownMode::Peaks && k != 1) continue;
+                if (mode == LaneBreakdownMode::Peaks)
+                {
+                    int best = -1; float bp = 0;
+                    for (size_t p = 0; p < P; ++p)
+                    {
+                        const auto& fr = part[p]->frames;
+                        if ((size_t) i < fr.size() && fr[(size_t) i].valid && fr[(size_t) i].peak > bp) { bp = fr[(size_t) i].peak; best = (int) p; }
+                    }
+                    if (best >= 0) { acc[(size_t) best] += 1; sum += 1; tot[(size_t) best] += 1; ++out.framesUsed; }
+                }
+                else
+                {
+                    bool any = false;
+                    for (size_t p = 0; p < P; ++p)
+                    {
+                        const auto& fr = part[p]->frames;
+                        if ((size_t) i < fr.size() && fr[(size_t) i].valid) { acc[p] += fr[(size_t) i].energyK; sum += fr[(size_t) i].energyK; tot[p] += fr[(size_t) i].energyK; any = true; }
+                    }
+                    out.framesUsed += any ? 1 : 0;
+                }
+            }
+            if (sum <= 0) continue;
+            auto& c = out.cols[(size_t) x];
+            c.valid = true;
+            for (size_t p = 0; p < P; ++p) c.share[p] = (float) (acc[p] / sum);
+        }
+        double all = 0; for (double v : tot) all += v;
+        if (all > 0) for (size_t p = 0; p < P; ++p) out.total[p] = (float) (tot[p] / all);
+        return out;
+    }
+
+    // start (seconds) of the loudest stretch of the given length on a lane, by mean K-weighted energy; -1 if none
+    double loudestStretch (const std::string& name, double lengthSec) const
+    {
+        std::lock_guard<std::mutex> lk (m);
+        auto it = lanes.find (name);
+        if (it == lanes.end()) return -1;
+        const auto& fr = it->second.frames;
+        const int64_t N = (int64_t) fr.size(), W = std::max<int64_t> (1, (int64_t) std::llround (lengthSec / kLaneHopSec));
+        if (N < W) return -1;
+        double e = 0; int n = 0;
+        for (int64_t i = 0; i < W; ++i) if (fr[(size_t) i].valid) { e += fr[(size_t) i].energyK; ++n; }
+        double best = n > W / 2 ? e / n : -1; int64_t at = 0;
+        for (int64_t i = W; i < N; ++i)
+        {
+            if (fr[(size_t) i].valid) { e += fr[(size_t) i].energyK; ++n; }
+            if (fr[(size_t) (i - W)].valid) { e -= fr[(size_t) (i - W)].energyK; --n; }
+            if (n > W / 2 && e / n > best) { best = e / n; at = i - W + 1; }
+        }
+        return best < 0 ? -1 : at * kLaneHopSec;
+    }
+
     // ---- persistence (simple binary, little-endian floats) ----
     std::string serialise() const
     {
         std::lock_guard<std::mutex> lk (m);
         std::string out;
         auto put = [&out] (const void* p, size_t n) { out.append ((const char*) p, n); };
-        const uint32_t magic = 0x524C4E31, count = (uint32_t) lanes.size();   // "RLN1"
+        uint32_t count = 0; for (auto& [k, l] : lanes) count += l.isRef ? 0 : 1;
+        const uint32_t magic = 0x524C4E32;   // "RLN2"
         put (&magic, 4); put (&count, 4);
         for (auto& [k, l] : lanes)
         {
-            const uint32_t nl = (uint32_t) l.name.size(), nf = (uint32_t) l.frames.size();
-            const uint8_t main = l.isMain ? 1 : 0;
-            put (&nl, 4); put (l.name.data(), nl); put (&l.colour, 4); put (&main, 1); put (&nf, 4);
+            if (l.isRef) continue;
+            const uint32_t nl = (uint32_t) l.name.size(), nf = (uint32_t) l.frames.size(), np = (uint32_t) l.parent.size();
+            const uint8_t flags = (uint8_t) ((l.isMain ? 1 : 0) | (l.isGroup ? 2 : 0));
+            put (&nl, 4); put (l.name.data(), nl); put (&l.colour, 4); put (&flags, 1);
+            put (&np, 4); put (l.parent.data(), np); put (&nf, 4);
             for (auto& f : l.frames)
             {
                 const uint8_t v = f.valid ? 1 : 0;
@@ -351,15 +504,24 @@ public:
         size_t p = 0;
         auto get = [&] (void* d, size_t n) { if (p + n > in.size()) return false; std::memcpy (d, in.data() + p, n); p += n; return true; };
         uint32_t magic = 0, count = 0;
-        if (! get (&magic, 4) || magic != 0x524C4E31 || ! get (&count, 4) || count > 4096) return false;
+        if (! get (&magic, 4) || (magic != 0x524C4E31 && magic != 0x524C4E32) || ! get (&count, 4) || count > 4096) return false;
+        const bool v2 = magic == 0x524C4E32;
         std::map<std::string, Lane> loaded;
         for (uint32_t i = 0; i < count; ++i)
         {
             Lane l; uint32_t nl = 0, nf = 0; uint8_t main = 0;
             if (! get (&nl, 4) || nl > 4096) return false;
             l.name.resize (nl);
-            if (! get (l.name.data(), nl) || ! get (&l.colour, 4) || ! get (&main, 1) || ! get (&nf, 4) || nf > (uint32_t) kLaneMaxFrames) return false;
-            l.isMain = main != 0;
+            if (! get (l.name.data(), nl) || ! get (&l.colour, 4) || ! get (&main, 1)) return false;
+            if (v2)
+            {
+                uint32_t np = 0;
+                if (! get (&np, 4) || np > 4096) return false;
+                l.parent.resize (np);
+                if (! get (l.parent.data(), np)) return false;
+            }
+            if (! get (&nf, 4) || nf > (uint32_t) kLaneMaxFrames) return false;
+            l.isMain = (main & 1) != 0; l.isGroup = (main & 2) != 0;
             l.frames.resize (nf);
             for (auto& f : l.frames)
             {
@@ -371,6 +533,7 @@ public:
             loaded[l.name] = std::move (l);
         }
         std::lock_guard<std::mutex> lk (m);
+        for (auto& [k, l] : lanes) if (l.isRef) loaded[k] = std::move (l);   // keep references already computed
         lanes = std::move (loaded); ++generation;
         return true;
     }

@@ -43,7 +43,7 @@ public:
     static juce::File commandFile() { return supportDir().getChildFile ("setup-command.json"); }
     static juce::File statusFile()  { return supportDir().getChildFile ("setup-status.json"); }
 
-    void requestSetup (const juce::String& action, bool skipMuted, bool skipEmpty)
+    void requestSetup (const juce::String& action, bool skipMuted, bool skipEmpty, bool includeGroups = false)
     {
         supportDir().createDirectory();
         auto* o = new juce::DynamicObject();
@@ -51,6 +51,7 @@ public:
         o->setProperty ("action", action);
         o->setProperty ("skipMuted", skipMuted);
         o->setProperty ("skipEmpty", skipEmpty);
+        o->setProperty ("includeGroups", includeGroups);
         o->setProperty ("sendName", "RefDeck Send");
         commandFile().replaceWithText (juce::JSON::toString (juce::var (o)));
     }
@@ -73,7 +74,8 @@ public:
         double preparedRate = 0;
         juce::int64 lastDoc = 0, lastStatus = 0;
         std::map<std::string, double> fader;      // track name -> fader dB, from the setup script
-        std::set<std::string> muted;
+        std::set<std::string> muted, groups;
+        std::map<std::string, std::string> parentOf;
         bool volumesKnown = false;
         std::vector<refdeck::PhaseTrack> tracks;
         std::vector<const float*> blocks;
@@ -102,6 +104,7 @@ public:
                     {
                         const auto& t = reader.track (idx[k]);
                         if (muted.count (t.name) != 0) continue;            // a muted track can't cancel anything
+                        if (groups.count (t.name) != 0) continue;           // a group is its tracks' sum: it would "double" each of them
                         auto it = fader.find (t.name);
                         tracks.push_back ({ t.owner, t.name, it != fader.end() ? it->second : 0.0 });
                         blocks.push_back (ptr[k]);
@@ -116,14 +119,27 @@ public:
                 lastStatus = now;
                 juce::var st;
                 if (statusFile().existsAsFile()) st = juce::JSON::parse (statusFile());
-                fader.clear(); muted.clear(); volumesKnown = false;
+                fader.clear(); muted.clear(); groups.clear(); parentOf.clear(); volumesKnown = false;
                 if (auto* arr = st.getProperty ("tracks", {}).getArray())
                     for (auto& t : *arr)
                     {
                         const auto name = t.getProperty ("name", "").toString().toStdString();
                         if (t.hasProperty ("volumeDb")) { fader[name] = (double) t.getProperty ("volumeDb", 0.0); volumesKnown = true; }
                         if ((bool) t.getProperty ("muted", false)) muted.insert (name);
+                        if ((bool) t.getProperty ("isGroup", false)) groups.insert (name);
+                        parentOf[name] = t.getProperty ("group", "").toString().toStdString();
                     }
+                if (lanes != nullptr && ! parentOf.empty())
+                {
+                    const auto names = laneNames (reader);
+                    for (int i = 0; i < refdeck::bus::kSlots; ++i)
+                    {
+                        const auto& t = reader.track (i);
+                        if (t.owner == 0 || names[(size_t) i].empty()) continue;
+                        auto it = parentOf.find (t.name);
+                        if (it != parentOf.end()) lanes->setMeta (names[(size_t) i], groups.count (t.name) != 0, it->second);
+                    }
+                }
                 std::vector<SendInfo> list;
                 const auto nowB = refdeck::bus::nowMs();
                 for (int i = 0; i < refdeck::bus::kSlots; ++i)

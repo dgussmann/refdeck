@@ -109,6 +109,7 @@ class RefDeckSetup(ControlSurface):
             return
         skip_muted = bool(cmd.get("skipMuted", True))
         skip_empty = bool(cmd.get("skipEmpty", True))
+        self._include_groups = bool(cmd.get("includeGroups", False))
         self._result = {"added": 0, "removed": 0, "skipped": 0, "errors": 0}
         self._restore_track = self.song().view.selected_track
         if action == "add":
@@ -133,8 +134,8 @@ class RefDeckSetup(ControlSurface):
         self._write_status()
 
     def _skip_reason(self, t, skip_muted, skip_empty):
-        if getattr(t, "is_foldable", False):
-            return "group"                       # groups carry their tracks' sum, which would pair with each track
+        if getattr(t, "is_foldable", False) and not getattr(self, "_include_groups", False):
+            return "group"                       # groups carry their tracks' sum (RefDeck's Lanes page can use them; Phasing leaves them out)
         if not getattr(t, "has_audio_output", True):
             return "no audio"
         if getattr(t, "is_frozen", False):
@@ -228,7 +229,13 @@ class RefDeckSetup(ControlSurface):
             for t in self.song().tracks:
                 vol = t.mixer_device.volume
                 db = _db(vol.str_for_value(vol.value))
-                entry = {"name": t.name, "muted": bool(t.mute) or db is None, "hasSend": self._has_send(t)}
+                entry = {"name": t.name, "muted": bool(t.mute) or db is None, "hasSend": self._has_send(t),
+                         "isGroup": bool(getattr(t, "is_foldable", False))}
+                try:
+                    if getattr(t, "is_grouped", False) and t.group_track is not None:
+                        entry["group"] = t.group_track.name
+                except Exception:
+                    pass
                 if db is not None:
                     entry["volumeDb"] = db
                 tracks.append(entry)

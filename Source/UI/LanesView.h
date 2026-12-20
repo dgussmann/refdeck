@@ -12,7 +12,10 @@ class LanesView : public juce::Component, public juce::SettableTooltipClient
 public:
     explicit LanesView (RefDeckProcessor& p) : proc (p)
     {
-        for (auto* b : { &addBtn, &removeBtn, &fitBtn, &followBtn, &recordBtn, &clearBtn }) addAndMakeVisible (b);
+        for (auto* b : { &addBtn, &removeBtn, &fitBtn, &followBtn, &recordBtn, &clearBtn, &levelBtn }) addAndMakeVisible (b);
+        levelBtn.setTooltip ("Contribution / Body / Peaks lanes: Tracks = every track (groups left out). Buses = group tracks and top-level tracks "
+                             "(needs sends on the groups: Phasing page > Include groups, and the RefDeckSetup script running so RefDeck knows which tracks are groups)");
+        levelBtn.onClick = [this] { busLevel = ! busLevel; levelBtn.setButtonText (busLevel ? "Level: Buses" : "Level: Tracks"); updateStats(); repaint(); };
         addAndMakeVisible (targetBox);
         followBtn.setClickingTogglesState (true);
         followBtn.setToggleState (true, juce::dontSendNotification);
@@ -50,6 +53,7 @@ public:
     // called by the editor's timer while the page is visible
     void tick()
     {
+        if (++refTick % 20 == 1) proc.requestReferenceLanes();
         refreshSourceMenus();
         const bool playing = proc.isHostPlaying();
         const double ph = proc.getHostTimeSec();
@@ -92,6 +96,18 @@ public:
         const float T = psrTarget();
         for (int i = 0; i < lanes.size(); ++i) paintLane (g, i, T);
 
+        // selection
+        if (hasSelection() || selecting)
+        {
+            const double a = juce::jmin (selStart, selEnd), b = juce::jmax (selStart, selEnd);
+            const float x0 = juce::jlimit ((float) area.getX(), (float) area.getRight(), xFor (a)), x1 = juce::jlimit ((float) area.getX(), (float) area.getRight(), xFor (b));
+            g.setColour (Theme::filter.withAlpha (0.13f)); g.fillRect (x0, (float) ruler.getY(), x1 - x0, (float) (area.getBottom() - ruler.getY()));
+            g.setColour (Theme::filter.withAlpha (0.7f));
+            g.drawVerticalLine ((int) x0, (float) ruler.getY(), (float) area.getBottom());
+            g.drawVerticalLine ((int) x1, (float) ruler.getY(), (float) area.getBottom());
+            g.setFont (Theme::font (11.0f * fontScale()));
+            g.drawText ("Bars " + juce::String (barOf (a), 1) + " - " + juce::String (barOf (b), 1), (int) x0 + 4, ruler.getY(), 160, ruler.getHeight(), juce::Justification::centredLeft);
+        }
         // playhead
         const double ph = proc.getHostTimeSec();
         if (ph >= viewStart && ph <= viewStart + viewLen)
@@ -123,7 +139,7 @@ public:
             key (psrColour (T - 3, T), "denser", 80);
             g.setColour (juce::Colours::white.withAlpha (0.8f)); g.fillRect (r.removeFromLeft (16).withSizeKeepingCentre (12, 2));
             g.setColour (Theme::textDim); g.drawText ("sample peak", r.removeFromLeft (90).withTrimmedLeft (4), juce::Justification::centredLeft);
-            g.drawText ("Body = short-term loudness (3 s), lighter top = momentary (400 ms). Wheel: zoom, drag: scroll, double-click: whole song",
+            g.drawText ("Shift-drag: select a stretch (stats and reference compare use it), click: clear. Wheel: zoom, drag: scroll",
                         r, juce::Justification::centredRight);
         }
     }
@@ -146,10 +162,30 @@ public:
     // ---- mouse: zoom, scroll, hover ----
     void mouseMove (const juce::MouseEvent& e) override { hoverX = graphArea().contains (e.getPosition()) ? e.x : -1; repaint(); }
     void mouseExit (const juce::MouseEvent&) override { hoverX = -1; repaint(); }
-    void mouseDown (const juce::MouseEvent& e) override { dragStartX = e.x; dragStartView = viewStart; }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        dragStartX = e.x; dragStartView = viewStart;
+        selecting = e.mods.isShiftDown() && graphArea().contains (e.getPosition());
+        if (selecting) { selStart = selEnd = timeFor ((float) e.x); }
+    }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (selecting)
+        {
+            selecting = false;
+            if (selEnd < selStart) std::swap (selStart, selEnd);
+            if (selEnd - selStart < 0.5) selStart = selEnd = -1;
+            updateStats(); repaint();
+        }
+        else if (e.getDistanceFromDragStart() < 3 && graphArea().contains (e.getPosition()) && hasSelection())
+        {
+            selStart = selEnd = -1; updateStats(); repaint();
+        }
+    }
     void mouseDrag (const juce::MouseEvent& e) override
     {
         if (! graphArea().contains (e.getMouseDownPosition())) return;
+        if (selecting) { selEnd = juce::jlimit (0.0, 3600.0, timeFor ((float) e.x)); hoverX = e.x; repaint(); return; }
         viewStart = juce::jmax (0.0, dragStartView - (e.x - dragStartX) * viewLen / juce::jmax (1, graphArea().getWidth()));
         followBtn.setToggleState (false, juce::dontSendNotification);
         hoverX = e.x; repaint();
@@ -174,12 +210,41 @@ public:
 private:
     static constexpr float kTargets[] = { 5, 6, 7, 8, 10, 12, 14 };
     static constexpr int kMaxLanes = 8;
+    static constexpr const char* kContribution = "#contribution";
+    static constexpr const char* kBody = "#body";
+    static constexpr const char* kPeaks = "#peaks";
+    static bool isBreakdown (const juce::String& n) { return n == kContribution || n == kBody || n == kPeaks; }
+    static bool isRef (const juce::String& n) { return n.startsWith ("Ref: "); }
+    static refdeck::LaneBreakdownMode modeOf (const juce::String& n)
+    {
+        return n == kBody ? refdeck::LaneBreakdownMode::Body : n == kPeaks ? refdeck::LaneBreakdownMode::Peaks : refdeck::LaneBreakdownMode::Contribution;
+    }
+    static juce::String displayName (const juce::String& n)
+    {
+        if (n == refdeck::LaneStore::kMainName) return "Main (master output)";
+        if (n == kContribution) return "Contribution: who makes the loudness";
+        if (n == kBody) return "Body: who fills between the hits";
+        if (n == kPeaks) return "Peaks: who hits the top";
+        return n;
+    }
+    static juce::Colour paletteColour (int rank)
+    {
+        static const juce::uint32 c[] = { 0xff4a90e2, 0xffff8a2a, 0xff3ccf91, 0xffb57bff, 0xffffd23f, 0xffff5a8a, 0xff40d0e0 };
+        return rank >= 0 && rank < 7 ? juce::Colour (c[rank]) : juce::Colour (0xff5a6070);
+    }
+    bool hasSelection() const { return selEnd > selStart && selStart >= 0; }
+    double rangeStart() const { return hasSelection() ? selStart : viewStart; }
+    double rangeEnd() const { return hasSelection() ? selEnd : viewStart + viewLen; }
+    refdeck::LaneLevel level() const { return busLevel ? refdeck::LaneLevel::Buses : refdeck::LaneLevel::Tracks; }
 
     struct LaneUi
     {
         std::unique_ptr<juce::ComboBox> box;
         juce::Rectangle<int> bounds, label, graph;
-        refdeck::LaneStats stats;
+        refdeck::LaneStats stats, refBest;      // refBest: the reference's loudest stretch as long as the range
+        double refBestAt = -1;
+        refdeck::LaneBreakdown totals;          // breakdown lanes: shares over the range
+        std::vector<int> rank;                  // breakdown lanes: palette rank per participant (-1 = Others)
     };
 
     float fontScale() const { return juce::jlimit (0.9f, 1.3f, scale); }
@@ -242,8 +307,10 @@ private:
     {
         juce::StringArray names;
         names.add (refdeck::LaneStore::kMainName);
+        names.addArray ({ kContribution, kBody, kPeaks });
+        for (auto& t : proc.getTracksSnapshot()) names.addIfNotAlreadyThere (RefDeckProcessor::refLaneName (*t));
         juce::StringArray tracks;
-        for (auto& i : proc.laneStore.list()) if (! i.isMain) tracks.addIfNotAlreadyThere (juce::String::fromUTF8 (i.name.c_str()));
+        for (auto& i : proc.laneStore.list()) if (! i.isMain && ! i.isRef) tracks.addIfNotAlreadyThere (juce::String::fromUTF8 (i.name.c_str()));
         for (auto& s : proc.phaseEngine.sends()) if (s.name.isNotEmpty()) tracks.addIfNotAlreadyThere (s.name);
         tracks.sortNatural();
         names.addArray (tracks);
@@ -255,7 +322,11 @@ private:
             auto& b = *lanes[(size_t) i].box;
             b.clear (juce::dontSendNotification);
             for (int k = 0; k < names.size(); ++k)
-                b.addItem (k == 0 ? juce::String ("Main (master output)") : names[k], k + 1);
+            {
+                if (k == 1) b.addSeparator();
+                if (k == 4) b.addSeparator();
+                b.addItem (displayName (names[k]), k + 1);
+            }
             const int idx = names.indexOf (proc.laneSources[i]);
             if (idx >= 0) b.setSelectedId (idx + 1, juce::dontSendNotification);
             else if (proc.laneSources[i].isNotEmpty()) b.setText (proc.laneSources[i] + " (not connected)", juce::dontSendNotification);
@@ -264,7 +335,7 @@ private:
 
     juce::String nextUnusedSource() const
     {
-        for (int k = 1; k < menuNames.size(); ++k) if (! proc.laneSources.contains (menuNames[k])) return menuNames[k];
+        for (int k = 1; k < menuNames.size(); ++k) if (! isBreakdown (menuNames[k]) && ! isRef (menuNames[k]) && ! proc.laneSources.contains (menuNames[k])) return menuNames[k];
         return {};
     }
 
@@ -278,8 +349,33 @@ private:
 
     void updateStats()
     {
+        const double a = rangeStart(), b = rangeEnd();
         for (int i = 0; i < (int) lanes.size(); ++i)
-            lanes[(size_t) i].stats = proc.laneStore.stats (proc.laneSources[i].toStdString(), viewStart, viewStart + viewLen, psrTarget());
+        {
+            auto& l = lanes[(size_t) i];
+            const auto src = proc.laneSources[i];
+            l.refBestAt = -1;
+            if (isBreakdown (src))
+            {
+                l.totals = proc.laneStore.breakdown (a, b, 1, modeOf (src), level());
+                // palette by share over the range, top 7 named, the rest are Others
+                std::vector<int> order (l.totals.names.size());
+                for (size_t k = 0; k < order.size(); ++k) order[k] = (int) k;
+                std::sort (order.begin(), order.end(), [&] (int x, int y) { return l.totals.total[(size_t) x] > l.totals.total[(size_t) y]; });
+                l.rank.assign (order.size(), -1);
+                for (size_t r = 0; r < order.size() && r < 7; ++r) if (l.totals.total[(size_t) order[r]] > 0.005f) l.rank[(size_t) order[r]] = (int) r;
+                continue;
+            }
+            double off = 0;
+            if (isRef (src)) if (auto t = proc.findTrackForLane (src)) off = proc.refLaneOffset (*t);
+            l.stats = proc.laneStore.stats (src.toStdString(), a + off, b + off, psrTarget());
+            if (isRef (src))
+            {
+                l.refBestAt = proc.laneStore.loudestStretch (src.toStdString(), b - a);
+                if (l.refBestAt >= 0) l.refBest = proc.laneStore.stats (src.toStdString(), l.refBestAt, l.refBestAt + (b - a), psrTarget());
+            }
+        }
+        mainStats = proc.laneStore.stats (refdeck::LaneStore::kMainName, a, b, psrTarget());
     }
 
     // ---- drawing ----
@@ -295,9 +391,12 @@ private:
 
     void paintLane (juce::Graphics& g, int i, float T)
     {
+        if (isBreakdown (proc.laneSources[i])) { paintBreakdownLane (g, i); return; }
         auto& l = lanes[(size_t) i];
         const auto gr = l.graph;
         const auto name = proc.laneSources[i];
+        double off = 0;
+        if (isRef (name)) if (auto t = proc.findTrackForLane (name)) off = proc.refLaneOffset (*t);
         g.setColour (Theme::panel); g.fillRect (gr);
         g.setColour (Theme::panel.brighter (0.03f)); g.fillRect (l.label);
 
@@ -324,7 +423,7 @@ private:
         }
         else
         {
-            const auto cols = proc.laneStore.columns (name.toStdString(), viewStart, viewStart + viewLen, gr.getWidth());
+            const auto cols = proc.laneStore.columns (name.toStdString(), viewStart + off, viewStart + viewLen + off, gr.getWidth());
             const float bottom = (float) gr.getBottom();
             juce::Path peak; bool penDown = false;
             for (int x = 0; x < (int) cols.size(); ++x)
@@ -347,14 +446,15 @@ private:
             if (! any)
             {
                 g.setColour (Theme::textDim); g.setFont (Theme::font (12.0f * fontScale()));
-                g.drawText (proc.laneStore.extentSec() > 0 ? "Nothing captured for this track in this part of the song" : "Play the song to fill this lane",
+                g.drawText (isRef (name) ? (proc.laneStore.has (name.toStdString()) ? "The reference doesn't reach this part of the song (as Sync mode lines it up)" : "Measuring the reference...")
+                            : proc.laneStore.extentSec() > 0 ? "Nothing captured for this track in this part of the song" : "Play the song to fill this lane",
                             gr, juce::Justification::centred);
             }
             // hover readout
             if (hoverX >= gr.getX() && hoverX < gr.getRight() && any)
             {
                 const double t = timeFor ((float) hoverX);
-                const auto c1 = proc.laneStore.columns (name.toStdString(), t - 0.05, t + 0.05, 1);
+                const auto c1 = proc.laneStore.columns (name.toStdString(), t - 0.05 + off, t + 0.05 + off, 1);
                 if (! c1.empty() && c1[0].valid)
                 {
                     const auto& c = c1[0];
@@ -384,13 +484,126 @@ private:
             line ("Peak " + Theme::formatDb (s.peakDb) + " dBFS   crest " + juce::String (s.crest, 1) + " dB");
             line ("PSR " + juce::String (s.psrMedian, 1) + " typical, " + juce::String (s.psrMin, 1) + " lowest", psrColour (s.psrMedian, T));
             line (juce::String (juce::roundToInt (s.pctAtTarget)) + "% of the time at PSR " + juce::String (juce::roundToInt (T)) + " or above", Theme::textDim);
+            if (isRef (name) && mainStats.valid)
+                line ("vs Main: " + signedDb (s.loudness - mainStats.loudness) + " LU, PSR " + signedDb (s.psrMedian - mainStats.psrMedian), Theme::streamB);
+            if (isRef (name) && l.refBestAt >= 0 && l.refBest.valid && hasSelection())
+            {
+                line ("Their loudest " + juce::String (rangeEnd() - rangeStart(), 0) + " s (at " + Theme::formatTime (l.refBestAt) + "):", Theme::streamB);
+                line ("  " + Theme::formatLufs (l.refBest.loudness) + " LUFS, PSR " + juce::String (l.refBest.psrMedian, 1) + ", "
+                      + juce::String (juce::roundToInt (l.refBest.pctAtTarget)) + "% at target", Theme::streamB);
+                if (mainStats.valid)
+                    line ("  your selection " + signedDb (mainStats.loudness - l.refBest.loudness) + " LU, PSR " + signedDb (mainStats.psrMedian - l.refBest.psrMedian), Theme::streamB);
+            }
             line ("Sub " + juce::String (juce::roundToInt (s.bandShare[0] * 100)) + "%  low " + juce::String (juce::roundToInt (s.bandShare[1] * 100))
                   + "%  mid " + juce::String (juce::roundToInt (s.bandShare[2] * 100)) + "%  high " + juce::String (juce::roundToInt (s.bandShare[3] * 100)) + "%", Theme::textDim);
         }
         else if (name.isNotEmpty() && lr.getHeight() > 12)
         {
             g.setColour (Theme::textDim);
-            g.drawFittedText ("Nothing captured in view", lr.removeFromTop ((int) (15 * fontScale())), juce::Justification::centredLeft, 1);
+            g.drawFittedText (hasSelection() ? "Nothing captured in the selection" : "Nothing captured in view", lr.removeFromTop ((int) (15 * fontScale())), juce::Justification::centredLeft, 1);
+        }
+    }
+
+    static juce::String signedDb (float v) { return (v >= 0 ? "+" : "") + juce::String (v, 1); }
+
+    // stacked shares per column: Contribution (all the time), Body (between the main output's hits), Peaks (the hits)
+    void paintBreakdownLane (juce::Graphics& g, int i)
+    {
+        auto& l = lanes[(size_t) i];
+        const auto gr = l.graph;
+        const auto src = proc.laneSources[i];
+        const auto mode = modeOf (src);
+        g.setColour (Theme::panel); g.fillRect (gr);
+        g.setColour (Theme::panel.brighter (0.03f)); g.fillRect (l.label);
+        g.setColour (Theme::grid.withAlpha (0.6f));
+        for (auto x : barLineXs) g.drawVerticalLine (x, (float) gr.getY(), (float) gr.getBottom());
+        for (float f : { 0.25f, 0.5f, 0.75f })
+            g.drawHorizontalLine (gr.getBottom() - (int) (f * gr.getHeight()), (float) gr.getX(), (float) gr.getRight());
+
+        const auto bd = proc.laneStore.breakdown (viewStart, viewStart + viewLen, gr.getWidth(), mode, level());
+        const size_t P = bd.names.size();
+        // map this view's participants to the ranks chosen over the range (by name)
+        std::vector<int> rk (P, -1);
+        for (size_t p = 0; p < P; ++p)
+            for (size_t q = 0; q < l.totals.names.size() && q < l.rank.size(); ++q)
+                if (l.totals.names[q] == bd.names[p]) { rk[p] = l.rank[q]; break; }
+        bool any = false;
+        for (int x = 0; x < (int) bd.cols.size(); ++x)
+        {
+            const auto& c = bd.cols[(size_t) x];
+            if (! c.valid) continue;
+            any = true;
+            float y = (float) gr.getBottom();
+            float others = 0;
+            for (int r = 0; r < 7; ++r)
+                for (size_t p = 0; p < P; ++p)
+                    if (rk[p] == r && c.share[p] > 0)
+                    {
+                        const float h = c.share[p] * gr.getHeight();
+                        g.setColour (paletteColour (r).withAlpha (0.85f));
+                        g.fillRect ((float) (gr.getX() + x), y - h, 1.0f, h);
+                        y -= h;
+                    }
+            for (size_t p = 0; p < P; ++p) if (rk[p] < 0) others += c.share[p];
+            if (others > 0) { g.setColour (paletteColour (-1)); g.fillRect ((float) (gr.getX() + x), y - others * gr.getHeight(), 1.0f, others * gr.getHeight()); }
+        }
+        if (! any)
+        {
+            g.setColour (Theme::textDim); g.setFont (Theme::font (12.0f * fontScale()));
+            juce::String msg = P == 0 ? (busLevel ? "No group tracks with a send yet (Phasing page > Include groups > Add sends)" : "No tracks with a send captured yet")
+                             : bd.needsMain && ! proc.laneStore.has (refdeck::LaneStore::kMainName) ? "Needs Main captured too: play the song with RefDeck on the master"
+                             : "Nothing captured in this part of the song";
+            g.drawText (msg, gr, juce::Justification::centred);
+        }
+        // hover: the biggest three at that moment
+        if (any && hoverX >= gr.getX() && hoverX < gr.getRight())
+        {
+            const int x = hoverX - gr.getX();
+            if (x < (int) bd.cols.size() && bd.cols[(size_t) x].valid)
+            {
+                std::vector<std::pair<float, juce::String>> v;
+                for (size_t p = 0; p < P; ++p) v.push_back ({ bd.cols[(size_t) x].share[p], juce::String::fromUTF8 (bd.names[p].c_str()) });
+                std::sort (v.begin(), v.end(), [] (auto& a, auto& b) { return a.first > b.first; });
+                juce::String s;
+                s << "Bar " << juce::String (barOf (timeFor ((float) hoverX)), 1) << "  ";
+                for (size_t k = 0; k < v.size() && k < 3 && v[k].first > 0.01f; ++k) s << "  " << v[k].second << " " << juce::roundToInt (v[k].first * 100) << "%";
+                g.setFont (Theme::font (11.0f * fontScale()));
+                const int tw = juce::GlyphArrangement::getStringWidthInt (g.getCurrentFont(), s) + 12;
+                auto box = juce::Rectangle<int> (hoverX + 8, gr.getY() + 3, tw, 16);
+                if (box.getRight() > gr.getRight()) box.setX (hoverX - 8 - tw);
+                g.setColour (Theme::bg.withAlpha (0.88f)); g.fillRoundedRectangle (box.toFloat(), 3.0f);
+                g.setColour (Theme::text); g.drawText (s, box, juce::Justification::centred);
+            }
+        }
+        // label: the top names with their share over the range
+        auto lr = l.label.reduced (6, 0);
+        lr.removeFromTop (juce::jmin (l.label.getHeight(), (int) (26 * fontScale())));
+        const int lh = (int) (15 * fontScale());
+        g.setFont (Theme::font (11.0f * fontScale()));
+        const auto& t = l.totals;
+        if (t.framesUsed > 0)
+        {
+            g.setColour (Theme::textDim);
+            const juce::String what = mode == refdeck::LaneBreakdownMode::Peaks ? "Share of the hits (" + juce::String (t.framesUsed) + " moments)"
+                                    : mode == refdeck::LaneBreakdownMode::Body ? "Share of the loudness between hits" : "Share of the loudness";
+            g.drawText (what + (hasSelection() ? ", selection" : ""), lr.removeFromTop (lh), juce::Justification::centredLeft);
+            float others = 0;
+            for (int r = 0; r < 7; ++r)
+                for (size_t q = 0; q < t.names.size() && q < l.rank.size(); ++q)
+                    if (l.rank[q] == r && lr.getHeight() >= lh)
+                    {
+                        auto row = lr.removeFromTop (lh);
+                        g.setColour (paletteColour (r)); g.fillRect (row.removeFromLeft (10).withSizeKeepingCentre (8, 8));
+                        g.setColour (Theme::text);
+                        g.drawText (juce::String (juce::roundToInt (t.total[q] * 100)) + "%  " + juce::String::fromUTF8 (t.names[q].c_str()), row.withTrimmedLeft (4), juce::Justification::centredLeft);
+                    }
+            for (size_t q = 0; q < t.names.size() && q < l.rank.size(); ++q) if (l.rank[q] < 0) others += t.total[q];
+            if (others > 0.005f && lr.getHeight() >= lh)
+            {
+                auto row = lr.removeFromTop (lh);
+                g.setColour (paletteColour (-1)); g.fillRect (row.removeFromLeft (10).withSizeKeepingCentre (8, 8));
+                g.setColour (Theme::textDim); g.drawText (juce::String (juce::roundToInt (others * 100)) + "%  others", row.withTrimmedLeft (4), juce::Justification::centredLeft);
+            }
         }
     }
 
@@ -426,6 +639,11 @@ private:
     }
 
     RefDeckProcessor& proc;
+    juce::TextButton levelBtn { "Level: Tracks" };
+    refdeck::LaneStats mainStats;
+    bool busLevel = false, selecting = false;
+    double selStart = -1, selEnd = -1;
+    int refTick = 0;
     juce::TextButton addBtn { "+ Lane" }, removeBtn { "- Lane" }, fitBtn { "Whole song" }, followBtn { "Follow" }, recordBtn { "Record" }, clearBtn { "Clear" };
     juce::ComboBox targetBox;
     std::vector<LaneUi> lanes;

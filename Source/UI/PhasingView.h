@@ -13,7 +13,7 @@ public:
     explicit PhasingView (RefDeckProcessor& p) : proc (p)
     {
         for (auto* b : { &addBtn, &removeBtn, &resetBtn, &pauseBtn }) addAndMakeVisible (b);
-        for (auto* t : { &skipMutedBtn, &skipEmptyBtn }) { addAndMakeVisible (t); t->setToggleState (true, juce::dontSendNotification); t->setColour (juce::ToggleButton::textColourId, Theme::text); }
+        for (auto* t : { &skipMutedBtn, &skipEmptyBtn, &groupsBtn }) { addAndMakeVisible (t); t->setToggleState (t != &groupsBtn, juce::dontSendNotification); t->setColour (juce::ToggleButton::textColourId, Theme::text); }
         addAndMakeVisible (viewport);
         viewport.setViewedComponent (&canvas, false);
         viewport.setScrollBarsShown (true, false);
@@ -27,6 +27,7 @@ public:
         pauseBtn.setTooltip ("Stop adding to the phasing measurements");
         skipMutedBtn.setTooltip ("Don't put sends on tracks that are muted");
         skipEmptyBtn.setTooltip ("Don't put sends on tracks without any clips");
+        groupsBtn.setTooltip ("Also put a send on each group track, so the Lanes page can show whole buses (Drums, Mid Bass...). Phasing leaves groups out either way");
 
         addBtn.onClick = [this] { request ("add"); };
         removeBtn.onClick = [this] { request ("remove"); };
@@ -74,10 +75,11 @@ public:
         auto r = getLocalBounds();
         auto head = r.removeFromTop (headerH).reduced (6, 4);
         auto row = head.removeFromTop (buttonsH);
-        addBtn.setBounds (row.removeFromLeft (170)); row.removeFromLeft (6);
-        removeBtn.setBounds (row.removeFromLeft (120)); row.removeFromLeft (12);
+        addBtn.setBounds (row.removeFromLeft (160)); row.removeFromLeft (6);
+        removeBtn.setBounds (row.removeFromLeft (110)); row.removeFromLeft (10);
         skipMutedBtn.setBounds (row.removeFromLeft (150)); row.removeFromLeft (4);
-        skipEmptyBtn.setBounds (row.removeFromLeft (150)); row.removeFromLeft (12);
+        skipEmptyBtn.setBounds (row.removeFromLeft (150)); row.removeFromLeft (4);
+        groupsBtn.setBounds (row.removeFromLeft (130)); row.removeFromLeft (12);
         resetBtn.setBounds (row.removeFromRight (130)); row.removeFromRight (6);
         pauseBtn.setBounds (row.removeFromRight (130));
         viewport.setBounds (r.reduced (6, 2));
@@ -87,7 +89,7 @@ public:
 private:
     void request (const juce::String& action)
     {
-        proc.phaseEngine.requestSetup (action, skipMutedBtn.getToggleState(), skipEmptyBtn.getToggleState());
+        proc.phaseEngine.requestSetup (action, skipMutedBtn.getToggleState(), skipEmptyBtn.getToggleState(), groupsBtn.getToggleState());
         message = action == "add" ? "Asked Live to add RefDeck Send to your tracks..." : "Asked Live to remove every RefDeck Send...";
         if (! proc.phaseEngine.setupScriptAlive()) message = "The Live setup script isn't running, so nothing will happen yet.";
         tick();
@@ -116,7 +118,7 @@ private:
 
     RefDeckProcessor& proc;
     juce::TextButton addBtn { "Add sends to tracks" }, removeBtn { "Remove sends" }, resetBtn { "Reset analysis" }, pauseBtn { "Pause analysis" };
-    juce::ToggleButton skipMutedBtn { "Skip muted tracks" }, skipEmptyBtn { "Skip empty tracks" };
+    juce::ToggleButton skipMutedBtn { "Skip muted tracks" }, skipEmptyBtn { "Skip empty tracks" }, groupsBtn { "Include groups" };
     juce::Viewport viewport;
     ReportCanvas canvas;
     juce::String line1, line2, message;
