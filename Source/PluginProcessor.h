@@ -230,6 +230,9 @@ public:
     // ---- mix report: the mix is profiled while the host plays; references are profiled in the background ----
     ReportEngine reportEngine;
     PhaseEngine phaseEngine;     // track-against-track phasing from RefDeck Send instances
+    refdeck::LaneStore laneStore;  // Lanes page: whole-song loudness timelines of the main output and each send
+    juce::StringArray laneSources; // Lanes page: what each lane shows (message thread; saved with the set)
+    void clearLanes();
     TrackAudioPtr getTrackAudio (const RefTrackPtr& t) { std::lock_guard<std::mutex> lk (trackLock); return t != nullptr ? t->audio : nullptr; }
 
 
@@ -281,6 +284,17 @@ private:
     std::atomic<bool> capPaused { false };
     double nullDiffE = 0.0, nullRefE = 0.0;
     float lastNullNudge = 0.0f;
+
+    // Lanes: the main output reduced to 100 ms frames on the audio thread, handed to the phase engine's thread
+    refdeck::LaneFrameBuilder mainLaneBuilder;
+    juce::AbstractFifo mainLaneFifo { 1024 };
+    std::array<std::pair<juce::int64, refdeck::LaneFrame>, 1024> mainLaneBuf;
+    void drainMainLanes (refdeck::LaneStore& store);
+    juce::String lanesId;                 // names the file the lanes are kept in between sessions
+    uint64_t lanesSavedGen = 0;
+    juce::File lanesFile() const;
+    void saveLanes();
+    void loadLanes();
 
     // graphics-latency delay line
     juce::AudioBuffer<float> delayBuf;

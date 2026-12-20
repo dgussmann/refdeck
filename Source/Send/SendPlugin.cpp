@@ -134,7 +134,7 @@ public:
         g.setColour (c); g.fillEllipse (14.0f, 79.0f, 9.0f, 9.0f);
         g.setColour (kText); g.drawFittedText (s, 30, 72, getWidth() - 44, 22, juce::Justification::centredLeft, 2);
         g.setColour (kDim); g.setFont (juce::FontOptions (11.0f));
-        g.drawFittedText ("Open RefDeck on the master > Phasing to see how this track interacts with the others.", 14, 98, getWidth() - 28, 26, juce::Justification::centredLeft, 2);
+        g.drawFittedText ("Open RefDeck on the master: Phasing shows how this track interacts with the others, Lanes its loudness and punch over the song.", 14, 98, getWidth() - 28, 26, juce::Justification::centredLeft, 2);
     }
     void resized() override { nameEdit.setBounds (64, 38, getWidth() - 78, 24); }
 

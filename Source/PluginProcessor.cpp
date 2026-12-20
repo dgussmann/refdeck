@@ -52,6 +52,8 @@ RefDeckProcessor::RefDeckProcessor()
     phaseEngine.getBpm = [this] { return getHostBpm(); };
     phaseEngine.getTimeSigNum = [this] { return getTimeSigNum(); };
     phaseEngine.getTimeSigDen = [this] { return getTimeSigDen(); };
+    phaseEngine.lanes = &laneStore;
+    phaseEngine.drainMainLanes = [this] (refdeck::LaneStore& st) { drainMainLanes (st); };
     phaseEngine.startThread (juce::Thread::Priority::low);
     applyUserDefaults();  // your saved defaults; a recalled session overrides them in setStateInformation
     startTimer (700); // a new instance with no session state may load the default reference set
@@ -152,6 +154,7 @@ void RefDeckProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         delayBuf.clear(); delayWrite = 0;
         updateLatency();
     }
+    mainLaneBuilder.prepare (sampleRate);
     monitor.prepare (sampleRate);
     for (auto* s : { &gainA, &gainB, &bMix }) s->reset (sampleRate, 0.015);
     gainA.setCurrentAndTargetValue (1.0f);
@@ -258,6 +261,14 @@ void RefDeckProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     // mix report: the mix as it arrives (before match gain), while the song plays
     if (playing && reportEngine.captureEnabled.load (std::memory_order_relaxed))
         reportEngine.capture.push (aL, aR, n, timeValid ? (double) hostSamples / sr : -1.0);
+    // Lanes page: the main output, frame by frame, while the song plays
+    if (playing && timeValid)
+        mainLaneBuilder.push (aL, aR, n, hostSamples, [this] (juce::int64 idx, const refdeck::LaneFrame& f)
+        {
+            int s1, n1, s2, n2;
+            mainLaneFifo.prepareToWrite (1, s1, n1, s2, n2);
+            if (n1 > 0) { mainLaneBuf[(size_t) s1] = { idx, f }; mainLaneFifo.finishedWrite (1); }
+        });
 
     // ---- B (reference) ----
     refBuf.clear (0, n);
@@ -984,6 +995,10 @@ void RefDeckProcessor::getStateInformation (juce::MemoryBlock& dest)
     settings.setProperty ("resetOnTrack", resetAnalysisOnTrackChange.load(), nullptr);
     settings.setProperty ("setName", currentSetName, nullptr);
     settings.setProperty ("setFile", currentSetFile.getFullPathName(), nullptr);
+    saveLanes();
+    if (lanesId.isNotEmpty()) settings.setProperty ("lanesId", lanesId, nullptr);
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr && juce::MessageManager::getInstance()->isThisTheMessageThread())
+        settings.setProperty ("laneSources", laneSources.joinIntoString ("\n"), nullptr);
     state.appendChild (tracksTree, nullptr);
     state.appendChild (settings, nullptr);
     if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
@@ -1020,6 +1035,10 @@ void RefDeckProcessor::setStateInformation (const void* data, int size)
         resetAnalysisOnTrackChange.store (settings.getProperty ("resetOnTrack", false));
         currentSetName = settings.getProperty ("setName").toString();
         currentSetFile = juce::File (settings.getProperty ("setFile").toString());
+        const auto id = settings.getProperty ("lanesId").toString();
+        if (id.isNotEmpty() && id != lanesId) { lanesId = id; loadLanes(); }
+        if (settings.hasProperty ("laneSources"))
+            laneSources = juce::StringArray::fromLines (settings.getProperty ("laneSources").toString());
     }
     if (ui.isValid()) uiState = ui;
 
@@ -1464,4 +1483,58 @@ void RefDeckProcessor::timerCallback()
     // a brand-new instance (no session recalled) can start with the default reference set
     if (! stateWasSet && getNumTracks() == 0 && loadDefaultSetInNewInstances() && defaultSetFile().existsAsFile())
         loadSet (defaultSetFile());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lanes page
+void RefDeckProcessor::drainMainLanes (refdeck::LaneStore& store)
+{
+    const auto now = refdeck::bus::nowMs();
+    int s1, n1, s2, n2;
+    mainLaneFifo.prepareToRead (mainLaneFifo.getNumReady(), s1, n1, s2, n2);
+    if (! phaseEngine.lanesPaused.load())
+    {
+        for (int i = 0; i < n1; ++i) store.add (refdeck::LaneStore::kMainName, mainLaneBuf[(size_t) (s1 + i)].first, mainLaneBuf[(size_t) (s1 + i)].second, 0, true, now);
+        for (int i = 0; i < n2; ++i) store.add (refdeck::LaneStore::kMainName, mainLaneBuf[(size_t) (s2 + i)].first, mainLaneBuf[(size_t) (s2 + i)].second, 0, true, now);
+    }
+    mainLaneFifo.finishedRead (n1 + n2);
+}
+
+juce::File RefDeckProcessor::lanesFile() const
+{
+    return PhaseEngine::supportDir().getChildFile ("Lanes").getChildFile (lanesId + ".rdlanes");
+}
+
+void RefDeckProcessor::saveLanes()
+{
+    const auto g = laneStore.gen();
+    if (g == lanesSavedGen) return;
+    if (lanesId.isEmpty()) lanesId = juce::Uuid().toDashedString();
+    const auto data = laneStore.serialise();
+    auto f = lanesFile();
+    f.getParentDirectory().createDirectory();
+    juce::MemoryOutputStream mo;
+    {
+        juce::GZIPCompressorOutputStream gz (mo, 6);
+        gz.write (data.data(), data.size());
+    }
+    if (f.replaceWithData (mo.getData(), mo.getDataSize())) lanesSavedGen = g;
+}
+
+void RefDeckProcessor::loadLanes()
+{
+    auto f = lanesFile();
+    juce::MemoryBlock mb;
+    if (! f.existsAsFile() || ! f.loadFileAsData (mb)) return;
+    juce::MemoryInputStream mi (mb, false);
+    juce::GZIPDecompressorInputStream gz (mi);
+    juce::MemoryBlock raw;
+    gz.readIntoMemoryBlock (raw);
+    if (laneStore.deserialise (std::string ((const char*) raw.getData(), raw.getSize())))
+        lanesSavedGen = laneStore.gen();
+}
+
+void RefDeckProcessor::clearLanes()
+{
+    laneStore.clear();
 }

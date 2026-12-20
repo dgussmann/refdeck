@@ -9,6 +9,7 @@
 #include "Dsp/DocExport.h"
 #include "Dsp/Phasing.h"
 #include "Dsp/Compare.h"
+#include "Dsp/Lanes.h"
 #include "Bus/BusReader.h"
 #include <random>
 #include <cstdio>
@@ -484,6 +485,47 @@ int main()
         check (parts.size() == 6 && parts[3].second.find ("<w:tbl>") != std::string::npos, "docx: document with tables", (double) parts.size());
     }
 
+
+    {
+        // ---- track lanes ----
+        const double fs = 48000;
+        LaneFrameBuilder b; b.prepare (fs);
+        LaneStore store;
+        auto s = sine (fs, 1000.0, -20.0, 12.0);
+        // main output: stereo, in 512-sample blocks, song starting at 0
+        for (size_t p = 0; p + 512 <= s.size(); p += 512)
+            b.push (s.data() + p, s.data() + p, 512, (int64_t) p, [&] (int64_t i, const LaneFrame& f) { store.add ("Main", i, f, 0, true); });
+        // a track: mono sum of the same centred sine, so it must read the same
+        LaneFrameBuilder bm; bm.prepare (fs);
+        for (size_t p = 0; p + 480 <= s.size(); p += 480)
+            bm.push (s.data() + p, nullptr, 480, (int64_t) p, [&] (int64_t i, const LaneFrame& f) { store.add ("Tone", i, f); });
+        auto st = store.stats ("Main", 0, 12, 8);
+        check (std::abs (st.loudness + 20.0f) < 0.15f, "lanes: loudness of 1 kHz -20 dBFS stereo (LUFS)", st.loudness);
+        check (std::abs (st.psrMedian) < 0.2f, "lanes: PSR of a 1 kHz stereo sine = 0 dB", st.psrMedian);
+        check (std::abs (st.crest - 3.01f) < 0.1f, "lanes: crest factor of a sine (dB)", st.crest);
+        check (st.pctAtTarget < 0.1f, "lanes: sine never reaches PSR 8 (%)", st.pctAtTarget);
+        auto sm = store.stats ("Tone", 0, 12, 8);
+        check (std::abs (sm.loudness - st.loudness) < 0.1f, "lanes: mono send reads like the stereo main (LU)", sm.loudness - st.loudness);
+        check (sm.bandShare[2] > 0.95f, "lanes: 1 kHz energy lands in the mid band", sm.bandShare[2]);
+        auto cols = store.columns ("Main", 0, 12, 120);
+        int ok = 0; for (auto& c : cols) ok += c.valid ? 1 : 0;
+        check (ok >= 90 && std::abs (cols[100].shortTerm + 20.0f) < 0.2f, "lanes: columns carry short-term loudness", cols[100].shortTerm);
+        check (std::abs (cols[100].peakDb + 20.0f) < 0.05f, "lanes: column peak (dBFS)", cols[100].peakDb);
+
+        // sub band, and a jump in the song (loop back): frames are replaced, nothing smeared across the jump
+        LaneFrameBuilder bs; bs.prepare (fs);
+        auto sub = sine (fs, 40.0, -10.0, 6.0);
+        for (size_t p = 0; p + 512 <= sub.size(); p += 512)
+            bs.push (sub.data() + p, nullptr, 512, (int64_t) p + 480000, [&] (int64_t i, const LaneFrame& f) { store.add ("Sub", i, f); });
+        auto ss = store.stats ("Sub", 10, 16, 8);
+        check (ss.valid && ss.bandShare[0] > 0.9f, "lanes: 40 Hz energy lands in the sub band", ss.bandShare[0]);
+        check (! store.stats ("Sub", 0, 9.9, 8).valid, "lanes: nothing recorded before the song position", 0);
+
+        // round trip
+        LaneStore copy;
+        check (copy.deserialise (store.serialise()) && std::abs (copy.stats ("Main", 0, 12, 8).loudness - st.loudness) < 1e-4f,
+               "lanes: save and load", (double) store.serialise().size());
+    }
     std::printf ("\n%s (%d failure%s)\n", failures ? "SELF-TEST FAILED" : "ALL TESTS PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

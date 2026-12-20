@@ -6,6 +6,7 @@
 #include <JuceHeader.h>
 #include "Bus/BusReader.h"
 #include "Dsp/Phasing.h"
+#include "Dsp/Lanes.h"
 #include <set>
 
 class PhaseEngine : public juce::Thread
@@ -19,6 +20,11 @@ public:
     std::function<int()> getTimeSigNum, getTimeSigDen;
 
     std::atomic<bool> paused { false };
+
+    // ---- track lanes: whole-song loudness timelines per send (and Main, fed by the processor) ----
+    refdeck::LaneStore* lanes = nullptr;
+    std::function<void (refdeck::LaneStore&)> drainMainLanes;
+    std::atomic<bool> lanesPaused { false };
 
     void reset() { resetRequested.store (true); notify(); }
 
@@ -71,6 +77,9 @@ public:
         bool volumesKnown = false;
         std::vector<refdeck::PhaseTrack> tracks;
         std::vector<const float*> blocks;
+        std::vector<refdeck::LaneFrameBuilder> laneBuild ((size_t) refdeck::bus::kSlots);
+        std::vector<uint64_t> laneOwner ((size_t) refdeck::bus::kSlots, 0);
+        std::vector<int64_t> laneDone ((size_t) refdeck::bus::kSlots, INT64_MIN);
 
         while (! threadShouldExit())
         {
@@ -79,6 +88,11 @@ public:
             if (resetRequested.exchange (false)) { analyser.reset(); reader.resetCursor(); }
 
             reader.poll();
+            if (lanes != nullptr)
+            {
+                if (drainMainLanes) drainMainLanes (*lanes);
+                if (! lanesPaused.load()) feedLanes (reader, laneBuild, laneOwner, laneDone, fader);
+            }
             if (! paused.load())
             {
                 reader.frames (analyser.frameSize(), analyser.hop(), [&] (int64_t songPos, const std::vector<int>& idx, const std::vector<const float*>& ptr)
@@ -139,6 +153,61 @@ public:
     }
 
 private:
+    // unique lane names (two tracks can share a name in Live), in slot order
+    static std::vector<std::string> laneNames (const refdeck::bus::Reader& reader)
+    {
+        std::vector<std::string> out ((size_t) refdeck::bus::kSlots);
+        std::map<std::string, int> seen;
+        for (int i = 0; i < refdeck::bus::kSlots; ++i)
+        {
+            const auto& t = reader.track (i);
+            if (t.owner == 0) continue;
+            std::string n = t.name.empty() ? "Send " + std::to_string (i + 1) : t.name;
+            if (n == refdeck::LaneStore::kMainName) n += " (track)";
+            const int k = ++seen[n];
+            out[(size_t) i] = k == 1 ? n : n + " (" + std::to_string (k) + ")";
+        }
+        return out;
+    }
+
+    void feedLanes (const refdeck::bus::Reader& reader, std::vector<refdeck::LaneFrameBuilder>& build,
+                    std::vector<uint64_t>& owner, std::vector<int64_t>& done, const std::map<std::string, double>& fader)
+    {
+        const auto names = laneNames (reader);
+        const auto now = refdeck::bus::nowMs();
+        for (int i = 0; i < refdeck::bus::kSlots; ++i)
+        {
+            const auto& t = reader.track (i);
+            auto& b = build[(size_t) i];
+            if (t.owner == 0 || t.sampleRate <= 0) { owner[(size_t) i] = 0; continue; }
+            if (owner[(size_t) i] != t.owner || std::abs (b.sampleRate() - t.sampleRate) > 0.5)
+            {
+                b.prepare (t.sampleRate); owner[(size_t) i] = t.owner; done[(size_t) i] = INT64_MIN;
+            }
+            if (t.base < 0 || t.data.empty()) continue;
+            const int64_t end = t.base + (int64_t) t.data.size();
+            int64_t start = done[(size_t) i];
+            if (start < t.base || start > end) start = t.base;      // first time, a gap, or the song jumped back
+            if (start >= end) continue;
+            // the send sits before the track's fader: apply the fader when the Live script reports it
+            const auto f = fader.find (t.name);
+            const double g = f != fader.end() ? std::pow (10.0, f->second / 20.0) : 1.0;
+            const auto& name = names[(size_t) i];
+            const uint32_t colour = t.colour;
+            b.push (t.data.data() + (start - t.base), nullptr, (int) (end - start), start, [&] (int64_t idx, refdeck::LaneFrame fr)
+            {
+                if (g != 1.0)
+                {
+                    fr.peak *= (float) g;
+                    const float g2 = (float) (g * g);
+                    fr.energyK *= g2; fr.energy *= g2; for (auto& v : fr.band) v *= g2;
+                }
+                lanes->add (name, idx, fr, colour, false, now);
+            });
+            done[(size_t) i] = end;
+        }
+    }
+
     juce::CriticalSection lock;
     std::shared_ptr<refdeck::Document> doc;
     std::vector<refdeck::ReportFinding> found;

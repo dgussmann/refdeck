@@ -1,0 +1,410 @@
+#pragma once
+// Track lanes: whole-song loudness / dynamics timelines for individual tracks (from RefDeck Send) and the main output.
+//
+// Audio is reduced to one small "frame" every 100 ms of song time: sample peak, K-weighted energy (BS.1770, for
+// momentary / short-term loudness and PSR), plain energy (RMS, crest factor) and energy in four bands. Frames are
+// indexed by song position, so a play-through fills the timeline bar by bar and playing a section again replaces it.
+// Plain C++ (no JUCE) so it can be unit-tested.
+
+#include "Loudness.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace refdeck
+{
+
+constexpr double kLaneHopSec = 0.1;      // one frame per 100 ms of song time
+constexpr int    kLaneMaxFrames = 36000; // one hour
+constexpr int    kLaneBands = 4;         // below 70 Hz, 70-250 Hz, 250 Hz-4 kHz, above 4 kHz
+inline const char* laneBandName (int b) { static const char* n[] = { "Sub (<70 Hz)", "Low (70-250 Hz)", "Mid (250 Hz-4 kHz)", "High (>4 kHz)" }; return n[b]; }
+
+struct LaneFrame
+{
+    float peak = 0;              // sample peak (linear)
+    float energyK = 0;           // K-weighted mean square, summed over channels (BS.1770 loudness = -0.691 + 10 log10)
+    float energy = 0;            // plain mean square per channel (RMS^2)
+    float band[kLaneBands] {};   // mean square per band (same scale as energy)
+    bool valid = false;
+};
+
+// Turns audio stamped with song positions into frames. Stereo (main output) or mono (a Send's L+R sum: its energies
+// are scaled as if the sound were centred in stereo, so a track and the main output read on the same loudness scale).
+class LaneFrameBuilder
+{
+public:
+    void prepare (double fs)
+    {
+        rate = fs > 0 ? fs : 48000.0;
+        hop = std::max<int64_t> (1, (int64_t) std::llround (rate * kLaneHopSec));
+        for (int c = 0; c < 2; ++c)
+        {
+            makeKWeighting (rate, kShelf[c], kHp[c]);
+            butter4 (rate, 70.0, true, lp70[c]);
+            butter4 (rate, 250.0, true, lp250[c]);
+            butter4 (rate, 4000.0, false, hp4k[c]);
+        }
+        restart();
+    }
+    double sampleRate() const { return rate; }
+    int64_t hopSamples() const { return hop; }
+
+    void restart()
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            kShelf[c].reset(); kHp[c].reset();
+            for (int s = 0; s < 2; ++s) { lp70[c][s].reset(); lp250[c][s].reset(); hp4k[c][s].reset(); }
+        }
+        expect = INT64_MIN; count = 0; acc = Acc();
+        settle = (int) (rate * 0.05);   // let the filters settle after a jump before trusting a frame
+    }
+
+    // R == nullptr: mono. songSample = song position of L[0]. emit (frameIndex, frame) for each completed frame.
+    template <typename Emit> void push (const float* L, const float* R, int n, int64_t songSample, Emit&& emit)
+    {
+        if (n <= 0) return;
+        if (songSample != expect) restart();
+        expect = songSample + n;
+        const int chans = R != nullptr ? 2 : 1;
+        const double monoScale = R != nullptr ? 1.0 : 2.0;   // mono sum of a centred stereo sound: 2 channels' worth
+        for (int i = 0; i < n; ++i)
+        {
+            const int64_t pos = songSample + i;
+            double kE = 0, e = 0, b0 = 0, b1 = 0, b3 = 0;
+            float pk = 0;
+            for (int c = 0; c < chans; ++c)
+            {
+                const double x = c == 0 ? L[i] : R[i];
+                pk = std::max (pk, (float) std::abs (x));
+                const double k = kHp[c].process (kShelf[c].process (x));
+                kE += k * k;
+                e += x * x;
+                const double l70 = lp70[c][1].process (lp70[c][0].process (x));
+                const double l250 = lp250[c][1].process (lp250[c][0].process (x));
+                const double h4 = hp4k[c][1].process (hp4k[c][0].process (x));
+                b0 += l70 * l70; b1 += l250 * l250; b3 += h4 * h4;
+            }
+            if (pos < 0) continue;
+            if (settle > 0) { --settle; }
+            else
+            {
+                acc.peak = std::max (acc.peak, pk);
+                acc.kE += kE; acc.e += e; acc.b0 += b0; acc.b250 += b1; acc.b3 += b3;
+                ++count;
+            }
+            if ((pos + 1) % hop == 0)    // last sample of a frame
+            {
+                if (count >= hop * 9 / 10) emit (pos / hop, finish (monoScale, chans));
+                count = 0; acc = Acc();
+            }
+        }
+    }
+
+private:
+    struct Acc { float peak = 0; double kE = 0, e = 0, b0 = 0, b250 = 0, b3 = 0; };
+
+    LaneFrame finish (double monoScale, int chans) const
+    {
+        LaneFrame f;
+        const double inv = 1.0 / (double) std::max<int64_t> (1, count);
+        f.peak = acc.peak;
+        f.energyK = (float) (acc.kE * inv * monoScale);
+        // per-channel scale for RMS and bands (so a stereo and a mono source read the same)
+        const double per = inv * (chans == 2 ? 0.5 : 1.0);
+        f.energy = (float) (acc.e * per);
+        const double sub = acc.b0 * per, upTo250 = acc.b250 * per, high = acc.b3 * per, all = acc.e * per;
+        f.band[0] = (float) sub;
+        f.band[1] = (float) std::max (0.0, upTo250 - sub);
+        f.band[3] = (float) high;
+        f.band[2] = (float) std::max (0.0, all - upTo250 - high);
+        f.valid = true;
+        return f;
+    }
+
+    // 4th-order Butterworth as two biquads (Q 0.5412, 1.3066)
+    static void butter4 (double fs, double fc, bool lowpass, Biquad* s)
+    {
+        const double qs[2] = { 0.5411961, 1.3065630 };
+        for (int k = 0; k < 2; ++k)
+        {
+            const double w = 2.0 * M_PI * fc / fs, cw = std::cos (w), al = std::sin (w) / (2.0 * qs[k]);
+            const double a0 = 1.0 + al;
+            if (lowpass) { s[k].b0 = (1 - cw) / 2 / a0; s[k].b1 = (1 - cw) / a0; s[k].b2 = s[k].b0; }
+            else         { s[k].b0 = (1 + cw) / 2 / a0; s[k].b1 = -(1 + cw) / a0; s[k].b2 = s[k].b0; }
+            s[k].a1 = -2 * cw / a0; s[k].a2 = (1 - al) / a0;
+        }
+    }
+
+    double rate = 48000;
+    int64_t hop = 4800, expect = INT64_MIN, count = 0;
+    int settle = 0;
+    Acc acc;
+    Biquad kShelf[2], kHp[2], lp70[2][2], lp250[2][2], hp4k[2][2];
+};
+
+// What a lane shows in one screen column (or at one moment)
+struct LaneColumn
+{
+    bool valid = false;
+    float peakDb = -100;       // highest sample peak in the column (dBFS)
+    float momentary = -100;    // highest momentary loudness (400 ms) in the column (LUFS)
+    float shortTerm = -100;    // short-term loudness (3 s) at the column (LUFS)
+    float psr = 0;             // peak (last 3 s) minus short-term loudness, lowest in the column (dB)
+    float crest = 0;           // peak minus RMS over the column (dB)
+    float bandShare[kLaneBands] {};   // share of the column's energy per band (0-1)
+};
+
+// Summary of a stretch of song on one lane
+struct LaneStats
+{
+    bool valid = false;
+    double seconds = 0;        // captured time in the range
+    float loudness = -100;     // gated loudness of the range (LUFS, BS.1770 gating on 400 ms blocks)
+    float maxShortTerm = -100;
+    float peakDb = -100;
+    float psrMedian = 0, psrMin = 0;
+    float pctAtTarget = 0;     // share of the time with PSR at or above the target (%)
+    float crest = 0;           // peak minus RMS over the range (dB)
+    float bandShare[kLaneBands] {};
+};
+
+struct Lane
+{
+    std::string name;
+    uint32_t colour = 0;
+    bool isMain = false;
+    int64_t lastUpdateMs = 0;
+    std::vector<LaneFrame> frames;      // index = song position / 100 ms
+};
+
+// All lanes, shared between the capture thread, the audio thread's drain and the UI.
+class LaneStore
+{
+public:
+    static constexpr const char* kMainName = "Main";
+
+    void add (const std::string& name, int64_t idx, const LaneFrame& f, uint32_t colour = 0, bool isMain = false, int64_t nowMs = 0)
+    {
+        if (idx < 0 || idx >= kLaneMaxFrames) return;
+        std::lock_guard<std::mutex> lk (m);
+        auto& l = lanes[name];
+        if (l.name.empty()) { l.name = name; l.isMain = isMain; }
+        if (colour != 0) l.colour = colour;
+        if ((int64_t) l.frames.size() <= idx) l.frames.resize ((size_t) idx + 1);
+        l.frames[(size_t) idx] = f;
+        l.lastUpdateMs = nowMs;
+        ++generation;
+    }
+
+    void clear() { std::lock_guard<std::mutex> lk (m); lanes.clear(); ++generation; }
+    void remove (const std::string& name) { std::lock_guard<std::mutex> lk (m); lanes.erase (name); ++generation; }
+    uint64_t gen() const { std::lock_guard<std::mutex> lk (m); return generation; }
+
+    struct Info { std::string name; uint32_t colour = 0; bool isMain = false; int64_t lastUpdateMs = 0; double capturedSec = 0; };
+    std::vector<Info> list() const
+    {
+        std::lock_guard<std::mutex> lk (m);
+        std::vector<Info> v;
+        for (auto& [k, l] : lanes)
+        {
+            int n = 0; for (auto& f : l.frames) n += f.valid ? 1 : 0;
+            v.push_back ({ l.name, l.colour, l.isMain, l.lastUpdateMs, n * kLaneHopSec });
+        }
+        return v;
+    }
+
+    // seconds from song start to the end of the last captured frame on any lane
+    double extentSec() const
+    {
+        std::lock_guard<std::mutex> lk (m);
+        size_t n = 0;
+        for (auto& [k, l] : lanes) for (size_t i = l.frames.size(); i > n; --i) if (l.frames[i - 1].valid) { n = i; break; }
+        return n * kLaneHopSec;
+    }
+
+    // one column per pixel for t0..t1 seconds
+    std::vector<LaneColumn> columns (const std::string& name, double t0, double t1, int px, float /*psrTarget*/ = 8.0f) const
+    {
+        std::vector<LaneColumn> out ((size_t) std::max (0, px));
+        if (px <= 0 || t1 <= t0) return out;
+        std::lock_guard<std::mutex> lk (m);
+        auto it = lanes.find (name);
+        if (it == lanes.end()) return out;
+        const auto& fr = it->second.frames;
+        const int64_t N = (int64_t) fr.size();
+        const double fps = 1.0 / kLaneHopSec;
+        for (int x = 0; x < px; ++x)
+        {
+            const double a = t0 + (t1 - t0) * x / px, b = t0 + (t1 - t0) * (x + 1) / px;
+            int64_t i0 = (int64_t) std::floor (a * fps), i1 = (int64_t) std::ceil (b * fps);
+            if (i1 <= i0) i1 = i0 + 1;
+            i0 = std::max<int64_t> (0, i0); i1 = std::min (N, i1);
+            auto& c = out[(size_t) x];
+            double e = 0, bs[kLaneBands] {}; int n = 0; float pk = 0;
+            for (int64_t i = i0; i < i1; ++i)
+            {
+                const auto& f = fr[(size_t) i];
+                if (! f.valid) continue;
+                const auto st = windowAt (fr, i);
+                if (! st.ok) continue;
+                ++n; pk = std::max (pk, f.peak); e += f.energy;
+                for (int k = 0; k < kLaneBands; ++k) bs[k] += f.band[k];
+                c.momentary = std::max (c.momentary, st.momentary);
+                c.shortTerm = n == 1 ? st.shortTerm : std::max (c.shortTerm, st.shortTerm);
+                c.psr = n == 1 ? st.psr : std::min (c.psr, st.psr);
+            }
+            if (n == 0) continue;
+            c.valid = true;
+            c.peakDb = gainToDb (pk);
+            c.crest = c.peakDb - 10.0f * (float) std::log10 (std::max (1e-12, e / n));
+            double tot = 0; for (double v : bs) tot += v;
+            for (int k = 0; k < kLaneBands; ++k) c.bandShare[k] = tot > 1e-12 ? (float) (bs[k] / tot) : 0.0f;
+        }
+        return out;
+    }
+
+    LaneStats stats (const std::string& name, double t0, double t1, float psrTarget) const
+    {
+        LaneStats s;
+        std::lock_guard<std::mutex> lk (m);
+        auto it = lanes.find (name);
+        if (it == lanes.end()) return s;
+        const auto& fr = it->second.frames;
+        const int64_t N = (int64_t) fr.size();
+        const int64_t i0 = std::max<int64_t> (0, (int64_t) std::floor (t0 / kLaneHopSec));
+        const int64_t i1 = std::min (N, (int64_t) std::ceil (t1 / kLaneHopSec));
+        std::vector<float> psrs; std::vector<double> blocks;
+        double e = 0, bs[kLaneBands] {}; float pk = 0; int n = 0;
+        for (int64_t i = i0; i < i1; ++i)
+        {
+            const auto& f = fr[(size_t) i];
+            if (! f.valid) continue;
+            ++n; pk = std::max (pk, f.peak); e += f.energy;
+            for (int k = 0; k < kLaneBands; ++k) bs[k] += f.band[k];
+            const auto st = windowAt (fr, i);
+            if (st.ok)
+            {
+                psrs.push_back (st.psr);
+                s.maxShortTerm = std::max (s.maxShortTerm, st.shortTerm);
+            }
+            if (st.mOk) blocks.push_back (st.mEnergy);
+        }
+        if (n == 0) return s;
+        s.valid = true;
+        s.seconds = n * kLaneHopSec;
+        s.peakDb = gainToDb (pk);
+        s.crest = s.peakDb - 10.0f * (float) std::log10 (std::max (1e-12, e / n));
+        double tot = 0; for (double v : bs) tot += v;
+        for (int k = 0; k < kLaneBands; ++k) s.bandShare[k] = tot > 1e-12 ? (float) (bs[k] / tot) : 0.0f;
+        // BS.1770 gating on the (overlapping) 400 ms blocks
+        double sum = 0; int cnt = 0;
+        for (double b : blocks) if (energyToLufs (b) > -70.0f) { sum += b; ++cnt; }
+        if (cnt > 0)
+        {
+            const float rel = energyToLufs (sum / cnt) - 10.0f;
+            double s2 = 0; int c2 = 0;
+            for (double b : blocks) if (energyToLufs (b) > -70.0f && energyToLufs (b) > rel) { s2 += b; ++c2; }
+            s.loudness = c2 > 0 ? energyToLufs (s2 / c2) : -100.0f;
+        }
+        if (! psrs.empty())
+        {
+            std::sort (psrs.begin(), psrs.end());
+            s.psrMedian = psrs[psrs.size() / 2];
+            s.psrMin = psrs.front();
+            int at = 0; for (float p : psrs) at += p >= psrTarget ? 1 : 0;
+            s.pctAtTarget = 100.0f * at / (float) psrs.size();
+        }
+        return s;
+    }
+
+    // ---- persistence (simple binary, little-endian floats) ----
+    std::string serialise() const
+    {
+        std::lock_guard<std::mutex> lk (m);
+        std::string out;
+        auto put = [&out] (const void* p, size_t n) { out.append ((const char*) p, n); };
+        const uint32_t magic = 0x524C4E31, count = (uint32_t) lanes.size();   // "RLN1"
+        put (&magic, 4); put (&count, 4);
+        for (auto& [k, l] : lanes)
+        {
+            const uint32_t nl = (uint32_t) l.name.size(), nf = (uint32_t) l.frames.size();
+            const uint8_t main = l.isMain ? 1 : 0;
+            put (&nl, 4); put (l.name.data(), nl); put (&l.colour, 4); put (&main, 1); put (&nf, 4);
+            for (auto& f : l.frames)
+            {
+                const uint8_t v = f.valid ? 1 : 0;
+                put (&v, 1);
+                if (v) { put (&f.peak, 4); put (&f.energyK, 4); put (&f.energy, 4); put (f.band, 4 * kLaneBands); }
+            }
+        }
+        return out;
+    }
+
+    bool deserialise (const std::string& in)
+    {
+        size_t p = 0;
+        auto get = [&] (void* d, size_t n) { if (p + n > in.size()) return false; std::memcpy (d, in.data() + p, n); p += n; return true; };
+        uint32_t magic = 0, count = 0;
+        if (! get (&magic, 4) || magic != 0x524C4E31 || ! get (&count, 4) || count > 4096) return false;
+        std::map<std::string, Lane> loaded;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            Lane l; uint32_t nl = 0, nf = 0; uint8_t main = 0;
+            if (! get (&nl, 4) || nl > 4096) return false;
+            l.name.resize (nl);
+            if (! get (l.name.data(), nl) || ! get (&l.colour, 4) || ! get (&main, 1) || ! get (&nf, 4) || nf > (uint32_t) kLaneMaxFrames) return false;
+            l.isMain = main != 0;
+            l.frames.resize (nf);
+            for (auto& f : l.frames)
+            {
+                uint8_t v = 0;
+                if (! get (&v, 1)) return false;
+                if (v && ! (get (&f.peak, 4) && get (&f.energyK, 4) && get (&f.energy, 4) && get (f.band, 4 * kLaneBands))) return false;
+                f.valid = v != 0;
+            }
+            loaded[l.name] = std::move (l);
+        }
+        std::lock_guard<std::mutex> lk (m);
+        lanes = std::move (loaded); ++generation;
+        return true;
+    }
+
+private:
+    struct Win { bool ok = false, mOk = false; float momentary = -100, shortTerm = -100, psr = 0; double mEnergy = 0; };
+
+    // momentary (400 ms = 4 frames) and short-term (3 s = 30 frames) loudness ending at frame i, PSR against the
+    // highest peak in the same 3 s (as RefDeck's live meter does). Needs most of the window captured.
+    static Win windowAt (const std::vector<LaneFrame>& fr, int64_t i)
+    {
+        Win w;
+        double eM = 0, eS = 0; int nM = 0, nS = 0; float pk = 0;
+        for (int64_t k = i; k > i - 30 && k >= 0; --k)
+        {
+            const auto& f = fr[(size_t) k];
+            if (! f.valid) continue;
+            eS += f.energyK; ++nS; pk = std::max (pk, f.peak);
+            if (k > i - 4) { eM += f.energyK; ++nM; }
+        }
+        if (nM >= 3) { w.mOk = true; w.mEnergy = eM / nM; w.momentary = energyToLufs (w.mEnergy); }
+        if (nS >= 20)
+        {
+            w.ok = true;
+            w.shortTerm = energyToLufs (eS / nS);
+            w.psr = gainToDb (pk) - w.shortTerm;
+            if (! w.mOk) w.momentary = w.shortTerm;
+        }
+        return w;
+    }
+
+    mutable std::mutex m;
+    std::map<std::string, Lane> lanes;
+    uint64_t generation = 0;
+};
+
+} // namespace refdeck

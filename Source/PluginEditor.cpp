@@ -19,8 +19,8 @@ namespace
         { -23, "-23 LUFS  (EBU R128 broadcast)" },
         { -24, "-24 LUFS  (ATSC A/85 US broadcast)" } };
     // tab order on screen
-    const Page kPageOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::StereoImage, Page::Correlation, Page::Phasing, Page::Dynamics, Page::Loudness, Page::Report };
-    constexpr int kNumPages = 9;
+    const Page kPageOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::StereoImage, Page::Correlation, Page::Phasing, Page::Lanes, Page::Dynamics, Page::Loudness, Page::Report };
+    constexpr int kNumPages = 10;
     // the automatable Select page parameter keeps its original seven pages and order (Phasing and Report aren't automatable)
     const Page kParamOrder[] = { Page::Playback, Page::Spectrum, Page::Stereo, Page::StereoImage, Page::Correlation, Page::Dynamics, Page::Loudness };
     constexpr int kParamPages = 7;
@@ -102,7 +102,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
         addAndMakeVisible (c);
 
     // ---- analysis header ----
-    const char* pageNames[] = { "Playback", "Spectrum", "Stereo", "Stereo Image", "Stereo Corr.", "Phasing", "Dynamics", "Loudness", "Report" };
+    const char* pageNames[] = { "Playback", "Spectrum", "Stereo", "Stereo Image", "Stereo Corr.", "Phasing", "Lanes", "Dynamics", "Loudness", "Report" };
     for (int i = 0; i < kNumPages; ++i)
     {
         auto* b = pageBtns.add (new juce::TextButton (pageNames[i]));
@@ -116,8 +116,9 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     pageBtns[3]->setTooltip ("Where each frequency sits between left and right (line) and how wide it spreads (shape). Frequency runs bottom to top");
     pageBtns[4]->setTooltip ("Stereo correlation per band (left against right of the whole mix): +1 mono-compatible, 0 wide, below 0 a stereo sound out of phase with itself");
     pageBtns[5]->setTooltip ("Phasing between tracks: which tracks cancel each other, double the same sound or stack up their peaks (needs RefDeck Send on the tracks)");
-    pageBtns[6]->setTooltip ("Dynamics per band: peak-to-average level over the last 3 s");
-    pageBtns[8]->setTooltip ("Mix report: compares your mix with the references on every measure and recommends what to change. Save as PDF or Word");
+    pageBtns[6]->setTooltip ("Track lanes: the whole song's loudness, peaks and PSR for the master and chosen tracks (RefDeck Send), on one bar ruler");
+    pageBtns[7]->setTooltip ("Dynamics per band: peak-to-average level over the last 3 s");
+    pageBtns[9]->setTooltip ("Mix report: compares your mix with the references on every measure and recommends what to change. Save as PDF or Word");
 
     imgRangeBox.addItemList ({ "100%", "75%", "50%", "36%", "25%" }, 1);
     imgRangeBox.setTooltip ("Range (horizontal zoom): a smaller range magnifies small left/right differences");
@@ -253,6 +254,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     addChildComponent (playbackView);
     addChildComponent (reportView);
     addChildComponent (phasingView);
+    addChildComponent (lanesView);
     reportView.getPsrTarget = [this] { return kPsrTargets[juce::jmax (0, psrTargetBox.getSelectedItemIndex())]; };
     playbackView.onFilterHold = [this] { filterBar.setHold (true); };
     matchInfo.toFront (false);
@@ -451,6 +453,8 @@ void RefDeckEditor::resized()
     reportView.setScale (juce::jlimit (0.9f, 1.25f, scale));
     phasingView.setBounds (reportView.getBounds());
     phasingView.setScale (juce::jlimit (0.9f, 1.25f, scale));
+    lanesView.setBounds (reportView.getBounds());
+    lanesView.setScale (juce::jlimit (0.9f, 1.25f, scale));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -472,6 +476,7 @@ void RefDeckEditor::timerCallback()
         if (page == Page::Playback) playbackView.tick();
         else if (page == Page::Report) { if (++reportTick % 8 == 0) reportView.tick(); }
         else if (page == Page::Phasing) { if (++reportTick % 15 == 0) phasingView.tick(); }
+        else if (page == Page::Lanes) { if (++reportTick % 3 == 0) lanesView.tick(); }
         else if (paused) analyserView.repaint();
         meters.tick();
         waveform.tick();
@@ -616,8 +621,8 @@ void RefDeckEditor::setPage (Page p)
     const bool hist = corr && analyserView.corrHistory;
     const bool spec = p == Page::Spectrum, loud = p == Page::Loudness;
     const bool dyn = p == Page::Dynamics, psrView = dyn && ! analyserView.dynBands;
-    const bool phs = p == Page::Phasing;
-    const bool rep = p == Page::Report || phs;   // full-page views without the graph controls
+    const bool phs = p == Page::Phasing, lns = p == Page::Lanes;
+    const bool rep = p == Page::Report || phs || lns;   // full-page views without the graph controls
     const bool freqPage = ! loud && ! pb && ! psrView && ! hist && ! rep;   // pages with a frequency axis
     const bool full = ! compact && ! rep;
     styleBox.setVisible (freqPage && full);
@@ -649,6 +654,8 @@ void RefDeckEditor::setPage (Page p)
     playbackView.setVisible (pb && ! compact);
     reportView.setVisible (p == Page::Report && ! compact);
     phasingView.setVisible (phs && ! compact);
+    lanesView.setVisible (lns && ! compact);
+    if (lns) lanesView.tick();
     if (p == Page::Report) reportView.tick();
     if (phs) phasingView.tick();
     if (freqPage)
@@ -829,6 +836,7 @@ void RefDeckEditor::saveUiState()
     u.setProperty ("latch", latchBtn.getToggleState(), nullptr);
     u.setProperty ("dynView", dynViewBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("psrTarget", psrTargetBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("lanesPsrTarget", lanesView.psrTargetIndex(), nullptr);
     u.setProperty ("postFilter", postFilterBtn.getToggleState(), nullptr);
     u.setProperty ("autoScale", autoScaleBtn.getToggleState(), nullptr);
     u.setProperty ("histISM", juce::String (histIBtn.getToggleState() ? "I" : "") + (histSBtn.getToggleState() ? "S" : "") + (histMBtn.getToggleState() ? "M" : ""), nullptr);
@@ -894,7 +902,8 @@ void RefDeckEditor::loadUiState()
     showBBtn.setToggleState (u.getProperty ("showB", true), juce::sendNotificationSync);
     uiSize = juce::jlimit (0, 3, (int) u.getProperty ("uiSize", 1));
     compact = u.getProperty ("compact", false);
-    setPage ((Page) juce::jlimit (0, 8, (int) u.getProperty ("page", 0)));
+    lanesView.setPsrTargetIndex (u.getProperty ("lanesPsrTarget", 3));
+    setPage ((Page) juce::jlimit (0, 9, (int) u.getProperty ("page", 0)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
