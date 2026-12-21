@@ -435,9 +435,25 @@ private:
         o.dateText = juce::Time::getCurrentTime().formatted ("%d %B %Y, %H:%M").toStdString();
         o.bpm = proc.getHostBpm(); o.timeSigNum = proc.getTimeSigNum(); o.timeSigDen = proc.getTimeSigDen();
         if (proc.phaseEngine.sends().size() >= 2) o.extra = proc.phaseEngine.findings();   // track phasing joins the summary
-        for (auto& i : proc.laneStore.list())                                                // are the drums already clipped?
-            if (! i.isMain && ! i.isRef && ! i.isGroup && refdeck::isKickOrSnareName (i.name) && i.name.find (" [pre]") == std::string::npos)
-                if (const float c = proc.laneStore.hitCrest (i.name); c > 0) o.drumHitCrest.push_back ({ i.name, c });
+        {
+            // who owns the hits that reach the top of the main output? Only drums that do are worth clipping
+            const auto pk = proc.laneStore.breakdown (0.0, proc.laneStore.extentSec(), 1, refdeck::LaneBreakdownMode::Peaks, refdeck::LaneLevel::Tracks);
+            std::map<std::string, float> share;
+            for (size_t k = 0; k < pk.names.size(); ++k) share[pk.names[k]] = pk.total[k];
+            const bool known = pk.framesUsed >= 20;
+            if (known)
+            {
+                std::vector<std::pair<std::string, float>> v (share.begin(), share.end());
+                std::sort (v.begin(), v.end(), [] (auto& a, auto& b) { return a.second > b.second; });
+                for (auto& x : v) if (x.second >= 0.05f && x.first.find (" [pre]") == std::string::npos) o.peakOwners.push_back (x);
+            }
+            for (auto& i : proc.laneStore.list())                                            // are the drums already clipped?
+                if (! i.isMain && ! i.isRef && ! i.isGroup && refdeck::isKickOrSnareName (i.name) && i.name.find (" [pre]") == std::string::npos)
+                {
+                    if (known && share[i.name] < 0.03f) continue;                            // never reaches the top: nothing to gain
+                    if (const float c = proc.laneStore.hitCrest (i.name); c > 0) o.drumHitCrest.push_back ({ i.name, c });
+                }
+        }
         auto doc = std::make_shared<refdeck::Document> (refdeck::buildReport (mix, refs, o));
         // track-against-track phasing, when RefDeck Sends are measuring: insert it before "About these measurements"
         if (proc.phaseEngine.sends().size() >= 2)

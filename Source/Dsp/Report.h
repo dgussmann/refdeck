@@ -63,6 +63,8 @@ struct ReportOptions
     std::vector<ReportFinding> extra;                     // e.g. track-against-track phasing
     // crest factor of each drum track's hits, from RefDeck Send (Lanes page); empty = not measured
     std::vector<std::pair<std::string, float>> drumHitCrest;
+    // tracks that own the hits reaching the top of the main output, with their share (Lanes page, Peaks); empty = unknown
+    std::vector<std::pair<std::string, float>> peakOwners;
 };
 
 // tracks whose name says they're a kick or a snare / clap (the ones the loudness advice would clip)
@@ -304,6 +306,12 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
             {
                 std::string s; for (size_t i = 0; i < v.size() && i < 4; ++i) s += (i ? ", " : "") + v[i].first + " " + f (v[i].second) + " dB"; return s;
             };
+            auto owners = [&]
+            {
+                std::string s;
+                for (size_t i = 0; i < opt.peakOwners.size() && i < 4; ++i) s += (i ? ", " : "") + opt.peakOwners[i].first + " " + pct (opt.peakOwners[i].second);
+                return s;
+            };
             if (! hard.empty() && soft.empty())
                 steps.push_back ("Your kick and snare tracks are already clipped hard (crest factor of their hits: " + list (hard) + "; unprocessed drums read about 12-18 dB), "
                                  "so more clipping there would only add distortion. Make the mix denser by raising what plays between the hits instead: sustain and saturation on the mid bass, "
@@ -314,6 +322,11 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
                                  + (hard.empty() ? std::string() : list (hard) + " are already clipped hard, leave those; ") + "a clipped drum reads about 6-9 dB), at most 1 dB on the drum bus, "
                                  "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "
                                  "Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
+            else if (! opt.peakOwners.empty())
+                steps.push_back ("Trim the peaks where they come from. The hits that reach the top of your master belong mostly to " + owners() + " (Lanes page, Peaks lane); "
+                                 "your kick and snare tracks hardly reach it, so clipping them would change nothing. Take 1-2 dB off the peaks of those tracks (a clipper on each, "
+                                 "unless one is already clipped hard), add a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain "
+                                 "reduction on the loudest hits. Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
             else
                 steps.push_back ("Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, "
                                  "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "

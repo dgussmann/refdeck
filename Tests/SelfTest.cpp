@@ -321,9 +321,10 @@ int main()
             AudioProfile ref = base; ref.integrated = -8.3f; ref.truePeak = 0.6f; ref.plr = 8.9f; ref.psrMedian = 8.3f; ref.psrP10 = 7.1f; ref.psrP90 = 14.1f; ref.lra = 8.0f;
             ref.stP95 = -6.6f; ref.stP10 = -15.4f;
             std::vector<NamedProfile> rr { { "Ref", ref, 180.0 } };
+            ReportOptions loudOpt;
             auto loudRec = [&] (const AudioProfile& m, std::string& finding, std::string& act, std::string& prio)
             {
-                auto doc = buildReport (m, rr, ReportOptions());
+                auto doc = buildReport (m, rr, loudOpt);
                 finding.clear(); act.clear(); prio.clear();
                 for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[2] == "Area")
                     for (auto& r : b.rows) if (r[2] == "Loudness") { prio = r[1]; finding = r[3]; act = r[4]; }
@@ -339,6 +340,14 @@ int main()
             AudioProfile m2 = ref; m2.truePeak = 0.6f; m2.plr = 10.9f; m2.integrated = -10.3f; m2.psrMedian = 10.3f;
             loudRec (m2, fi, ac, pr);
             check (has (ac, "Trim the peaks") && ! has (ac, "Don't add more clipping") && pr == "Medium", "report: density shortfall gives peak-trimming advice", 0);
+            // 2b) the drums don't reach the top: name the tracks that do, never "clip the kick and snare"
+            loudOpt.peakOwners = { { "4b Punch Kick", 0.17f }, { "21 Movement Bass", 0.16f }, { "13 saw square", 0.11f } };
+            loudRec (m2, fi, ac, pr);
+            check (has (ac, "21 Movement Bass 16%") && has (ac, "hardly reach it") && ! has (ac, "clipping on the kick and snare"), "report: peak trimming aimed at the tracks that own the peaks", 0);
+            loudOpt.drumHitCrest = { { "9 Snare", 13.0f } };   // a drum that does reach the top and isn't clipped yet
+            loudRec (m2, fi, ac, pr);
+            check (has (ac, "clipping on 9 Snare 13.0 dB"), "report: an unclipped drum that reaches the top is still named", 0);
+            loudOpt = ReportOptions();
             // 3) unused headroom -> raise the level
             AudioProfile m3 = ref; m3.truePeak = -4.0f; m3.plr = 8.9f; m3.integrated = -12.9f;
             loudRec (m3, fi, ac, pr);
