@@ -279,6 +279,17 @@ int main()
         check (std::abs (mono.octaves[5].levelDb + 12.0f) < 1.0f, "profile: 1 kHz octave level (dB)", mono.octaves[5].levelDb);
         check (mono.octaves[5].relDb > mono.octaves[2].relDb + 40.0f, "profile: other octaves far below the tone", mono.octaves[2].relDb);
         check (std::abs (mono.psrMedian) < 0.5f, "profile: PSR of a steady sine (0 dB)", mono.psrMedian);
+        // drop PSR: a quiet, spiky intro (clicks) followed by a loud steady section (a sine, PSR about 0)
+        {
+            std::vector<float> L; const int n1 = (int) (fs * 30), n2 = (int) (fs * 20);
+            L.assign ((size_t) (n1 + n2), 0.0f);
+            for (int i = 0; i < n1; ++i) L[(size_t) i] = (i % (int) (fs / 2) < 40 ? 0.8f : 0.0f) + 0.12f * (float) std::sin (2.0 * M_PI * 220.0 * i / fs);
+            for (int i = 0; i < n2; ++i) L[(size_t) (n1 + i)] = 0.5f * (float) std::sin (2.0 * M_PI * 110.0 * i / fs);
+            std::vector<float> R (L);
+            AudioProfile dp; profileBuffer (L.data(), R.data(), (int64_t) L.size(), fs, dp, [] { return false; });
+            std::printf ("    (typical %.1f, drops %.1f, has %d)\n", dp.psrMedian, dp.psrDrop, dp.hasDrop() ? 1 : 0);
+            check (dp.hasDrop() && dp.psrDrop < 3.0f && dp.psrMedian > dp.psrDrop + 10.0f, "profile: PSR in the drops ignores a quiet, spiky intro", dp.psrDrop);
+        }
 
         std::vector<NamedProfile> refs { { "Ref", anti, 12.0 } };
         auto doc = buildReport (mono, refs, ReportOptions{});
@@ -320,6 +331,7 @@ int main()
             AudioProfile base; profileBuffer (tone.data(), R3.data(), (int64_t) tone.size(), fs, base, [] { return false; });
             AudioProfile ref = base; ref.integrated = -8.3f; ref.truePeak = 0.6f; ref.plr = 8.9f; ref.psrMedian = 8.3f; ref.psrP10 = 7.1f; ref.psrP90 = 14.1f; ref.lra = 8.0f;
             ref.stP95 = -6.6f; ref.stP10 = -15.4f;
+            ref.psrDrop = 0.0f; ref.stDropFloor = -100.0f;   // drop PSR falls back to the typical value unless a test sets it
             std::vector<NamedProfile> rr { { "Ref", ref, 180.0 } };
             ReportOptions loudOpt;
             auto loudRec = [&] (const AudioProfile& m, std::string& finding, std::string& act, std::string& prio)
@@ -344,6 +356,47 @@ int main()
             loudOpt.peakOwners = { { "4b Punch Kick", 0.17f }, { "21 Movement Bass", 0.16f }, { "13 saw square", 0.11f } };
             loudRec (m2, fi, ac, pr);
             check (has (ac, "21 Movement Bass 16%") && has (ac, "hardly reach it") && ! has (ac, "clipping on the kick and snare"), "report: peak trimming aimed at the tracks that own the peaks", 0);
+            // 2c) the Dynamics recommendation uses the same drum-aware advice: hard-clipped drums are never told to clip again
+            {
+                ReportOptions o; o.drumHitCrest = { { "4b Punch Kick", 4.1f } };
+                o.peakOwners = { { "4b Punch Kick", 0.20f }, { "13 saw square", 0.11f } };
+                auto doc = buildReport (m2, rr, o);
+                std::string dynF, dynA, loudA;
+                for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[2] == "Area")
+                    for (auto& r : b.rows) { if (r[2] == "Dynamics" && has (r[3], "less dense")) { dynF = r[3]; dynA = r[4]; } if (r[2] == "Loudness") loudA = r[4]; }
+                check (has (dynA, "already clipped hard") && ! has (dynA, "clipping on the kick and snare") && has (dynA, "13 saw square 11%") && ! has (loudA, "clipping on the kick and snare"),
+                       "report: density advice never tells hard-clipped drums to clip again", 0);
+            }
+            // 2d) dense in the drops, open intro and breakdown: no "less dense" finding, contrast is named instead
+            {
+                AudioProfile m = m2; m.psrMedian = 10.3f; m.psrDrop = 8.5f; m.stDropFloor = -11.0f;
+                AudioProfile r2 = ref; r2.psrDrop = 8.3f; r2.stDropFloor = -10.6f;
+                std::vector<NamedProfile> rr2 { { "Ref", r2, 180.0 } };
+                auto doc = buildReport (m, rr2, ReportOptions());
+                bool lessDense = false, contrast = false;
+                for (auto& b : doc.blocks)
+                {
+                    if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[2] == "Area") for (auto& r : b.rows) if (r[2] == "Dynamics" && has (r[3], "less dense")) lessDense = true;
+                    if (b.type == DocBlock::Bullet && has (b.text, "contrast, not a density problem")) contrast = true;
+                }
+                check (! lessDense && contrast, "report: density is judged in the drops, not across quiet sections", 0);
+            }
+            // 2e) "most noticeable" points at the drop, never at a sparse intro
+            {
+                AudioProfile m = m2; m.psrDrop = 11.0f; m.stDropFloor = -12.0f; m.series = TimeSeries(); m.series.hostTime = true;
+                for (int k = 0; k < 480; ++k)
+                {
+                    const double t = k * 0.1; const bool intro = t < 16.0;
+                    m.series.psrTime.push_back (t); m.series.psr.push_back (intro ? 16.0f : 11.0f); m.series.st.push_back (intro ? -20.0f : -8.0f);
+                }
+                ReportOptions o; o.bpm = 120;
+                auto doc = buildReport (m, rr, o);
+                std::string dynF;
+                for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[2] == "Area")
+                    for (auto& r : b.rows) if (r[2] == "Dynamics" && has (r[3], "less dense")) dynF = r[3];
+                std::printf ("    (%s)\n", dynF.c_str());
+                check (has (dynF, "Most noticeable at bars 9") && ! has (dynF, "bars 1-"), "report: least-dense bars are searched in the drops only", 0);
+            }
             loudOpt.drumHitCrest = { { "9 Snare", 13.0f } };   // a drum that does reach the top and isn't clipped yet
             loudRec (m2, fi, ac, pr);
             check (has (ac, "clipping on 9 Snare 13.0 dB"), "report: an unclipped drum that reaches the top is still named", 0);

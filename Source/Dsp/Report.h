@@ -248,6 +248,7 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     const Stat TP  = stat (refs, [] (const AudioProfile& p) { return (double) p.truePeak; });
     const Stat PLR = stat (refs, [] (const AudioProfile& p) { return (double) p.plr; });
     const Stat PSR = stat (refs, [] (const AudioProfile& p) { return (double) p.psrMedian; });
+    const Stat DPSR = stat (refs, [] (const AudioProfile& p) { return (double) p.dropPsr(); });   // PSR in the drops
     const Stat P10 = stat (refs, [] (const AudioProfile& p) { return (double) p.psrP10; });
     const Stat P90 = stat (refs, [] (const AudioProfile& p) { return (double) p.psrP90; });
     const Stat LRA = stat (refs, [] (const AudioProfile& p) { return (double) std::max (0.0f, p.lra); });
@@ -256,6 +257,49 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     const Stat WH  = stat (refs, [] (const AudioProfile& p) { return (double) p.widthHigh; });
     const Stat CA  = stat (refs, [] (const AudioProfile& p) { return (double) p.corrAll; });
     const Stat CL  = stat (refs, [] (const AudioProfile& p) { return (double) p.corrLowAll; });
+
+    // ---- where the peaks come from: one drum-aware piece of advice for every recommendation that says "trim the peaks" ----
+    // With RefDeck Send on the drums, RefDeck knows whether they're already clipped (hit crest factor) and which tracks own the
+    // hits that reach the top of the master (Lanes, Peaks). Advice to clip the kick and snare is only given when they need it.
+    auto peakAdvice = [&]
+    {
+        std::vector<std::pair<std::string, float>> hard, soft;
+        for (auto& [n, c] : opt.drumHitCrest) if (c > 0) (c <= 9.5f ? hard : soft).push_back ({ n, c });
+        auto list = [&] (const std::vector<std::pair<std::string, float>>& v)
+        {
+            std::string s; for (size_t i = 0; i < v.size() && i < 4; ++i) s += (i ? ", " : "") + v[i].first + " " + f (v[i].second) + " dB"; return s;
+        };
+        std::vector<std::pair<std::string, float>> others;   // peak owners that aren't drums already clipped hard
+        for (auto& o : opt.peakOwners)
+        {
+            bool isHard = false; for (auto& h : hard) if (h.first == o.first) isHard = true;
+            if (! isHard && ! isKickOrSnareName (o.first)) others.push_back (o);
+        }
+        auto owners = [&] (const std::vector<std::pair<std::string, float>>& v)
+        {
+            std::string s; for (size_t i = 0; i < v.size() && i < 4; ++i) s += (i ? ", " : "") + v[i].first + " " + pct (v[i].second); return s;
+        };
+        const std::string stop = " Stop when the PSR in the drops reaches about " + f (DPSR.mean) + " dB.";
+        if (! hard.empty() && soft.empty())
+            return "Your kick and snare tracks are already clipped hard (crest factor of their hits: " + list (hard) + "; unprocessed drums read about 12-18 dB), "
+                   "so more clipping there would only add distortion. The hits stick out because the body sags between them: raise what plays between the hits instead - "
+                   "ease sidechain ducking on the bass and mids (a lower ratio, less depth, a release of about 60-100 ms), add sustain and saturation on the mid bass, "
+                   "or a sustained layer or louder atmos in the drops (the Lanes page's Body lane shows what fills the gaps)."
+                   + (others.empty() ? std::string() : " Other tracks also reach the top of your master: " + owners (others) + " (Lanes page, Peaks lane) - 1-2 dB of clipping on those is fine.")
+                   + " If peaks still need trimming, use a clipper of about 1-2 dB on the master before the limiter." + stop;
+        if (! soft.empty())
+            return "Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on " + list (soft) + " (crest factor of their hits; "
+                   + (hard.empty() ? std::string() : list (hard) + " are already clipped hard, leave those; ") + "a clipped drum reads about 6-9 dB), at most 1 dB on the drum bus, "
+                   "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits." + stop;
+        if (! opt.peakOwners.empty())
+            return "Trim the peaks where they come from. The hits that reach the top of your master belong mostly to " + owners (opt.peakOwners) + " (Lanes page, Peaks lane); "
+                   "your kick and snare tracks hardly reach it, so clipping them would change nothing. Take 1-2 dB off the peaks of those tracks (a clipper on each, "
+                   "unless one is already clipped hard), add a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain "
+                   "reduction on the loudest hits." + stop;
+        return "Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, "
+               "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits." + stop
+               + " (With RefDeck Send on the drum tracks, RefDeck checks first whether they're already clipped.)";
+    };
 
     // ---- loudness ----
     // A loudness gap has several possible causes, and the fix differs for each. Integrated loudness = true peak - PLR,
@@ -277,13 +321,15 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     };
     const double dI = mix.integrated - I.mean;
     const double dPLR = mix.plr - PLR.mean;
-    const double dPsrTyp = mix.psrMedian - PSR.mean;
+    const double dPsrTyp = mix.dropPsr() - DPSR.mean;   // density judged in the drops, not across quiet sections
     if (dI <= -1.0)
     {
         const double gap = -dI;
         const double unused = std::max (0.0, -1.0 - (double) mix.truePeak);                 // room left under a -1 dBTP ceiling
         const double refsAbove = std::max (0.0, TP.mean - std::max (-1.0, (double) mix.truePeak)); // references peaking higher than -1 / your peak
-        const bool alreadyDense = dPLR <= 0.5 && dPsrTyp <= 0.5;                             // as dense as the references, or more
+        const double quietGap0 = mix.stP10 - QUIET.mean;
+        // as dense as the references in the drops; a song-wide PLR gap that comes from quieter sections is contrast, not density
+        const bool alreadyDense = dPsrTyp <= 0.5 && (dPLR <= 0.5 || quietGap0 <= -1.5);
         const double density = alreadyDense ? 0.0 : std::max (0.0, std::min (dPLR, dPsrTyp + 1.0));
         const double dropGap = mix.stP95 - LOUD.mean;                                        // loudest 5%: the drops
         const double quietGap = mix.stP10 - QUIET.mean;
@@ -298,39 +344,8 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
         }
         if (density >= 0.5)
         {
-            causes.push_back ("your hits stick out further above the body than " + refPoss() + " (PLR " + f (mix.plr) + " vs " + f (PLR.mean) + " LU)");
-            // with RefDeck Send on the drums, check whether they're already clipped before telling you to clip them
-            std::vector<std::pair<std::string, float>> hard, soft;
-            for (auto& [n, c] : opt.drumHitCrest) if (c > 0) (c <= 9.5f ? hard : soft).push_back ({ n, c });
-            auto list = [&] (const std::vector<std::pair<std::string, float>>& v)
-            {
-                std::string s; for (size_t i = 0; i < v.size() && i < 4; ++i) s += (i ? ", " : "") + v[i].first + " " + f (v[i].second) + " dB"; return s;
-            };
-            auto owners = [&]
-            {
-                std::string s;
-                for (size_t i = 0; i < opt.peakOwners.size() && i < 4; ++i) s += (i ? ", " : "") + opt.peakOwners[i].first + " " + pct (opt.peakOwners[i].second);
-                return s;
-            };
-            if (! hard.empty() && soft.empty())
-                steps.push_back ("Your kick and snare tracks are already clipped hard (crest factor of their hits: " + list (hard) + "; unprocessed drums read about 12-18 dB), "
-                                 "so more clipping there would only add distortion. Make the mix denser by raising what plays between the hits instead: sustain and saturation on the mid bass, "
-                                 "a shorter sidechain release, a sustained layer or louder atmos in the drops (the Lanes page's Body lane shows what fills the gaps). "
-                                 "If peaks still need trimming, use a clipper of about 1-2 dB on the master before the limiter. Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
-            else if (! soft.empty())
-                steps.push_back ("Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on " + list (soft) + " (crest factor of their hits; "
-                                 + (hard.empty() ? std::string() : list (hard) + " are already clipped hard, leave those; ") + "a clipped drum reads about 6-9 dB), at most 1 dB on the drum bus, "
-                                 "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "
-                                 "Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
-            else if (! opt.peakOwners.empty())
-                steps.push_back ("Trim the peaks where they come from. The hits that reach the top of your master belong mostly to " + owners() + " (Lanes page, Peaks lane); "
-                                 "your kick and snare tracks hardly reach it, so clipping them would change nothing. Take 1-2 dB off the peaks of those tracks (a clipper on each, "
-                                 "unless one is already clipped hard), add a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain "
-                                 "reduction on the loudest hits. Stop when the typical PSR reaches about " + f (PSR.mean) + " dB.");
-            else
-                steps.push_back ("Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, "
-                                 "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. "
-                                 "Stop when the typical PSR reaches about " + f (PSR.mean) + " dB. (With RefDeck Send on the drum tracks, RefDeck checks first whether they're already clipped.)");
+            causes.push_back ("your hits stick out further above the body than " + refPoss() + " (PSR in the drops " + f (mix.dropPsr()) + " vs " + f (DPSR.mean) + " dB; PLR " + f (mix.plr) + " vs " + f (PLR.mean) + " LU)");
+            steps.push_back (peakAdvice());
         }
         if (refsAbove >= 0.5)
         {
@@ -354,11 +369,11 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
             steps.push_back ("Add presence with saturation on the mid bass and leads, or a broad +1 dB bell around 3 kHz before the master clipper.");
         }
         if (alreadyDense)
-            steps.push_back ("Don't add more clipping or limiting: your mix is already as dense as " + refAvgName() + " (PLR " + f (mix.plr) + " vs " + f (PLR.mean) + " LU, typical PSR " + f (mix.psrMedian) + " vs " + f (PSR.mean) + " dB), so more would only cost punch.");
+            steps.push_back ("Don't add more clipping or limiting: in the drops your mix is already as dense as " + refAvgName() + " (PSR " + f (mix.dropPsr()) + " vs " + f (DPSR.mean) + " dB), so more would only cost punch.");
         if (causes.empty())
         {
             causes.push_back ("the gap is spread over peak level and density");
-            steps.push_back ("Raise the limiter input in 0.5 dB steps while watching the typical PSR; stop before it drops below about " + f (PSR.mean - 0.5) + " dB.");
+            steps.push_back ("Raise the limiter input in 0.5 dB steps while watching the PSR in the drops; stop before it drops below about " + f (DPSR.mean - 0.5) + " dB.");
         }
         // only a density shortfall is a real mix problem; peak level, contrast and a dense-enough mix make it low priority
         if (density < 0.5 && unused < 0.5) prio = 2;
@@ -414,31 +429,49 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     else matches.push_back ("True peak: " + f (mix.truePeak) + " dBTP, inside the -1 dBTP safety margin.");
 
     // ---- density (PSR) ----
-    const double dPsr = mix.psrMedian - PSR.mean;
+    // Judged in the drops (windows within a few LU of the loudest), for the mix and the references alike: quiet intros and
+    // breakdowns raise the song-wide median by design, and the Arrangement advice asks for exactly that.
+    const double dPsr = mix.dropPsr() - DPSR.mean;
+    const double dPsrAll = mix.psrMedian - PSR.mean;
+    const float dropFloor = mix.hasDrop() ? mix.stDropFloor : -1000.0f;
+    // only the loud sections are searched, so "most noticeable" points at drops, not at a sparse intro
+    auto psrWhereLoud = [&] (auto test)
+    {
+        std::vector<double> t;
+        for (size_t k = 0; k < ts.psr.size(); ++k)
+            if ((k >= ts.st.size() || ts.st[k] >= dropFloor) && test (ts.psr[k])) t.push_back (ts.psrTime[k]);
+        return loc.describe (t, 0.1, 5);
+    };
     auto psrWhere = [&] (auto test) { std::vector<double> t; for (size_t k = 0; k < ts.psr.size(); ++k) if (test (ts.psr[k])) t.push_back (ts.psrTime[k]); return loc.describe (t, 0.1, 5); };
+    const std::string inDrops = mix.hasDrop() ? "in the drops (the loudest parts of the song)" : "across the song";
     if (dPsr >= 1.0)
     {
         recs.push_back ({ dPsr >= 2.0 ? 0 : 1, "Dynamics",
-            "Your mix is less dense: its typical PSR is " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ", so its hits stick out " + f (dPsr) + " dB further above the body of the sound.",
-            "Bring the peaks closer to the body in small steps at several places: 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, about 2 dB from a clipper on the master before the limiter, "
-            "then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits. Saturating the bass and mids raises the body without adding peaks. Re-check until the typical PSR is near " + f (PSR.mean) + " dB"
-            + std::string (many ? " (the average of all references - matching only the densest one gives a more crushed master than most of them)." : ".") });
-        const float thr = (float) std::max (P90.mean, PSR.mean + 2.0);
-        addWhere (recs.back(), "Least dense: PSR above " + f (thr) + " dB", psrWhere ([thr] (float v) { return v > thr; }), "Most noticeable");
+            "Your mix is less dense " + inDrops + ": its PSR there is " + f (mix.dropPsr()) + " dB against " + f (DPSR.mean) + " dB for " + refAvgName() + ", so its hits stick out " + f (dPsr) + " dB further above the body of the sound.",
+            peakAdvice() + " Saturating the bass and mids raises the body without adding peaks."
+            + std::string (many ? " (The target is the average of all references - matching only the densest one gives a more crushed master than most of them.)" : "") });
+        const float thr = (float) (DPSR.mean + 2.0);
+        addWhere (recs.back(), "Least dense in the drops: PSR above " + f (thr) + " dB", psrWhereLoud ([thr] (float v) { return v > thr; }), "Most noticeable");
     }
     else if (dPsr <= -1.0)
     {
         recs.push_back ({ dPsr <= -2.0 ? 0 : 1, "Dynamics",
-            "Your mix is more squashed: typical PSR " + f (mix.psrMedian) + " dB against " + f (PSR.mean) + " dB for " + refAvgName() + ".",
+            "Your mix is more squashed " + inDrops + ": PSR " + f (mix.dropPsr()) + " dB against " + f (DPSR.mean) + " dB for " + refAvgName() + ".",
             "Find the stage that works hardest and back it off by about " + f (-dPsr) + " dB in total. Watch the master limiter's gain reduction (reset its peak hold first): more than about 4-5 dB on the hits is the usual cause. "
             "If one sound (often the snare) makes it jump much more than the others, that sound is too loud or too spiky at the source - check for the same sample layered on two tracks, which can add up to 6 dB of peak. "
             "Also check each clipper takes only 1-2 dB: the gain before a clipper sets how hard it works, the fader after it sets the level. "
             "Turn off clip or soft-clip options on master compressors, and leave a bus compressor off if the drums sound better without it. "
             "If the mix gets too quiet afterwards, win the level back with a master clipper of about 2 dB before the limiter, not more limiting." });
-        const float thr = (float) std::min (P10.mean, PSR.mean - 2.0);
-        addWhere (recs.back(), "Most squashed: PSR below " + f (thr) + " dB", psrWhere ([thr] (float v) { return v < thr; }), "Most squashed");
+        const float thr = (float) std::min (P10.mean, DPSR.mean - 2.0);
+        addWhere (recs.back(), "Most squashed: PSR below " + f (thr) + " dB", psrWhereLoud ([thr] (float v) { return v < thr; }), "Most squashed");
     }
-    else matches.push_back ("Density (PSR): typical " + f (mix.psrMedian) + " dB vs " + f (PSR.mean) + " dB.");
+    else
+    {
+        std::string m = "Density (PSR) in the drops: " + f (mix.dropPsr()) + " dB vs " + f (DPSR.mean) + " dB.";
+        if (dPsrAll >= 1.0)
+            m += " Across the whole song it reads " + f (mix.psrMedian) + " vs " + f (PSR.mean) + " dB because your quieter sections are more open - that is contrast, not a density problem.";
+        matches.push_back (m);
+    }
 
     // ---- contrast within the song ----
     const double spreadMix = mix.psrP90 - mix.psrP10, spreadRef = P90.mean - P10.mean;
@@ -737,12 +770,14 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
     d.h1 ("Dynamics");
     d.para ("PSR (peak to short-term loudness) measures how far the hits stick out above the body of the sound over 3-second windows. "
             "Around 12-14 dB suits a mix-down, 7-8 dB a loud master that keeps its punch, 5-6 dB a dense club master. "
-            "The typical value is the median over the song; the 10% and 90% values show how much it changes between sections.");
+            "Density is judged in the drops (windows within 4 LU of the loudest part of the song), because quiet intros and breakdowns raise the song-wide value by design. "
+            "The typical value is the median over the whole song; the 10% and 90% values show how much it changes between sections.");
     {
         auto& t = d.table ({ "Measure", opt.mixName, many ? "References (average)" : "Reference", "References (range)", "Difference" }, { 2.4f, 1, 1.2f, 1.3f, 1 });
         auto row = [&] (const std::string& name, double m, const Stat& s)
         { t.rows.push_back ({ name, f (m), f (s.mean), range (s, 1, false, nRefs), f (m - s.mean, 1, true) }); t.rowStyle.push_back (0); };
-        row ("PSR typical (dB)", mix.psrMedian, PSR);
+        row ("PSR in the drops (dB)", mix.dropPsr(), DPSR);
+        row ("PSR typical, whole song (dB)", mix.psrMedian, PSR);
         row ("PSR in the densest 10% (dB)", mix.psrP10, P10);
         row ("PSR in the most open 10% (dB)", mix.psrP90, P90);
         t.rows.push_back ({ "Time at or above the target (" + f (opt.psrTarget, 0) + " dB)", pct (mix.shareAtOrAbove (opt.psrTarget)), pct (ABV.mean),

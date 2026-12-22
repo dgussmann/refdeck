@@ -42,6 +42,7 @@ struct TimeSeries
     std::vector<std::vector<float>> octCorr, octEnergy, octWidth, octBal;   // [octave][frame]
     std::vector<float> lowWidth, lowEnergy;        // below 160 Hz, per frame
     std::vector<double> psrTime; std::vector<float> psr;   // gated PSR samples (every 100 ms), time = centre of the 3 s window
+    std::vector<float> st;                         // short-term loudness of the same windows (LUFS)
     std::vector<double> peakTime; std::vector<float> peakDb;   // 100 ms blocks whose true peak reached -1.5 dBTP or more
     bool empty() const { return frameTime.empty() && psrTime.empty(); }
 };
@@ -57,6 +58,12 @@ struct AudioProfile
     float psrMedian = 0.0f, psrP10 = 0.0f, psrP90 = 0.0f, psrMean = 0.0f;
     std::vector<float> psrValues;  // for "% of the time above a target"
     float stP10 = -100.0f, stP50 = -100.0f, stP95 = -100.0f;  // short-term loudness distribution
+    // PSR in the loud sections only (the drops): median over windows within kDropRange LU of the loudest (stP95).
+    // Quiet intros and breakdowns raise the song-wide median by design, so density is judged here.
+    static constexpr float kDropRange = 4.0f;
+    float psrDrop = 0.0f, stDropFloor = -100.0f;   // stDropFloor stays -100 when not measured
+    bool hasDrop() const { return stDropFloor > -99.0f; }
+    float dropPsr() const { return hasDrop() ? psrDrop : psrMedian; }
     std::vector<BandProfile> octaves, thirds;
     float widthAll = 0.0f, widthLow = 0.0f, widthHigh = 0.0f;  // side share: 20 Hz-20 kHz, <160 Hz, >=160 Hz
     float corrAll = 1.0f, corrLowAll = 1.0f;                   // full band: energy weighted, 5th percentile
@@ -189,6 +196,10 @@ public:
             p.psrMedian = percentile (psrG, 0.5); p.psrP10 = percentile (psrG, 0.1); p.psrP90 = percentile (psrG, 0.9);
             p.psrMean = (float) (std::accumulate (psrG.begin(), psrG.end(), 0.0) / (double) psrG.size());
             p.stP10 = percentile (stG, 0.10); p.stP50 = percentile (stG, 0.5); p.stP95 = percentile (stG, 0.95);
+            std::vector<float> loud;
+            const float floorSt = p.stP95 - AudioProfile::kDropRange;
+            for (size_t i = 0; i < stG.size(); ++i) if (stG[i] >= floorSt) loud.push_back (psrG[i]);
+            if (loud.size() >= 20) { p.psrDrop = percentile (loud, 0.5); p.stDropFloor = floorSt; }   // 2 s of windows at least
         }
 
         p.octaves = oct.result (p.integrated);
@@ -205,7 +216,7 @@ public:
             ts.frameTime = frameTimes;
             ts.octCorr = oct.frameCorr; ts.octEnergy = oct.frameEnergy; ts.octWidth = oct.frameWidth; ts.octBal = oct.frameBal;
             ts.lowWidth = lowBand.frameWidth[0]; ts.lowEnergy = lowBand.frameEnergy[0];
-            ts.psrTime = tG; ts.psr = psrG;
+            ts.psrTime = tG; ts.psr = psrG; ts.st = stG;
             ts.peakTime = peakT; ts.peakDb = peakV;
         }
         return p;
