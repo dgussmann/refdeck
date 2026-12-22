@@ -297,14 +297,15 @@ public:
 
         createBtn.setTooltip ("Compare the analysed part of your mix with the references and write the report");
         pauseBtn.setTooltip ("Stop adding to the mix analysis (for example while you play other songs through the project)");
-        resetBtn.setTooltip ("Throw away the mix analysis and start again - do this after changing the mix");
+        resetBtn.setTooltip ("Throw away the mix analysis (and the Phasing page's results, which feed the report) and start again - do this after changing the mix");
         pdfBtn.setTooltip ("Save the report as a PDF file");
         wordBtn.setTooltip ("Save the report as a Word document (.docx)");
         revealBtn.setTooltip ("Show the saved file in the Finder");
 
         createBtn.onClick = [this] { createReport(); };
         pauseBtn.onClick  = [this] { proc.reportEngine.captureEnabled.store (! pauseBtn.getToggleState()); tick(); };
-        resetBtn.onClick  = [this] { proc.reportEngine.resetMix(); message = "Mix analysis cleared. Play the song again to measure it."; tick(); };
+        // the phasing findings join the report, so a fresh report starts them afresh too
+        resetBtn.onClick  = [this] { proc.reportEngine.resetMix(); proc.phaseEngine.reset(); message = "Mix and phasing analysis cleared. Play the song again to measure it."; tick(); };
         pdfBtn.onClick    = [this] { save (false); };
         wordBtn.onClick   = [this] { save (true); };
         revealBtn.onClick = [this] { if (lastSaved.existsAsFile()) lastSaved.revealToUser(); };

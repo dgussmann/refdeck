@@ -26,7 +26,15 @@ public:
     std::function<void (refdeck::LaneStore&)> drainMainLanes;
     std::atomic<bool> lanesPaused { false };
 
-    void reset() { resetRequested.store (true); notify(); }
+    // Clears the phasing measurements and the findings at once (the page and the mix report stop showing them right away);
+    // the analysis thread empties its accumulators on its next pass.
+    void reset()
+    {
+        { const juce::ScopedLock sl (lock); doc.reset(); found.clear(); }
+        measuredSeconds.store (0.0);
+        resetRequested.store (true); notify();
+    }
+    double analysedSeconds() const { return measuredSeconds.load(); }
 
     std::shared_ptr<refdeck::Document> document() { const juce::ScopedLock sl (lock); return doc; }
     std::vector<refdeck::ReportFinding> findings() { const juce::ScopedLock sl (lock); return found; }
@@ -87,7 +95,7 @@ public:
         {
             const double sr = getSampleRate ? getSampleRate() : 48000.0;
             if (sr > 0 && std::abs (sr - preparedRate) > 1.0) { analyser.prepare (sr); preparedRate = sr; reader.resetCursor(); }
-            if (resetRequested.exchange (false)) { analyser.reset(); reader.resetCursor(); }
+            if (resetRequested.exchange (false)) { analyser.reset(); reader.resetCursor(); lastDoc = 0; }
 
             reader.poll();
             if (lanes != nullptr)
@@ -164,7 +172,9 @@ public:
                 std::vector<refdeck::ReportFinding> fnd;
                 auto d = std::make_shared<refdeck::Document> (analyser.document (o, &fnd));
                 const juce::ScopedLock sl (lock);
+                if (resetRequested.load()) continue;   // a clear came in while this was being built: drop it
                 doc = d; found = std::move (fnd);
+                measuredSeconds.store (analyser.analysedSeconds());
             }
             wait (20);
         }
@@ -234,4 +244,5 @@ private:
     std::vector<SendInfo> sendList;
     juce::var status;
     std::atomic<bool> resetRequested { false }, busOk { false };
+    std::atomic<double> measuredSeconds { 0.0 };
 };

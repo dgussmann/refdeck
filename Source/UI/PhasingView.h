@@ -23,7 +23,9 @@ public:
 
         addBtn.setTooltip ("Live only: the RefDeck Setup script puts a RefDeck Send at the end of every track (not on groups, returns or the master)");
         removeBtn.setTooltip ("Live only: removes every RefDeck Send from the set (do this before you archive or share the project)");
-        resetBtn.setTooltip ("Throw away the phasing measurements and start again - do this after changing the mix");
+        resetBtn.setTooltip ("Clear the phasing results: throws away the measurements and findings on this page and takes them out of the mix report. "
+                             "The sends stay on your tracks - play the song again to measure afresh");
+        resetBtn.setColour (juce::TextButton::buttonColourId, Theme::warn.withAlpha (0.35f));
         pauseBtn.setTooltip ("Stop adding to the phasing measurements");
         skipMutedBtn.setTooltip ("Don't put sends on tracks that are muted");
         skipEmptyBtn.setTooltip ("Don't put sends on tracks without any clips");
@@ -31,7 +33,7 @@ public:
 
         addBtn.onClick = [this] { request ("add"); };
         removeBtn.onClick = [this] { request ("remove"); };
-        resetBtn.onClick = [this] { proc.phaseEngine.reset(); message = "Phasing measurements cleared. Play the song again."; tick(); };
+        resetBtn.onClick = [this] { clearResults(); };
         pauseBtn.onClick = [this] { proc.phaseEngine.paused.store (pauseBtn.getToggleState()); tick(); };
         pauseBtn.setToggleState (proc.phaseEngine.paused.load(), juce::dontSendNotification);
         canvas.doc = std::make_shared<refdeck::Document> (instructions());
@@ -46,9 +48,12 @@ public:
         const auto sends = e.sends();
         int playing = 0; for (auto& s : sends) if (s.sending) ++playing;
         juce::StringArray names; for (auto& s : sends) names.add (s.name.isNotEmpty() ? s.name : "(unnamed)");
+        const double secs = e.analysedSeconds();
+        const juce::String measured = secs < 1.0 ? "Nothing measured yet" : "Measured " + juce::String ((int) secs / 60) + ":" + juce::String ((int) secs % 60).paddedLeft ('0', 2) + " of playback";
         line1 = ! e.busAvailable() ? "The send bus isn't available on this computer."
               : sends.empty() ? "No RefDeck Sends connected yet."
-              : juce::String (sends.size()) + (sends.size() == 1 ? " send connected" : " sends connected") + " (" + juce::String (playing) + " sending): " + names.joinIntoString (", ");
+              : measured + (e.paused.load() ? " (paused)" : "") + ". " + juce::String (sends.size()) + (sends.size() == 1 ? " send connected" : " sends connected")
+                + " (" + juce::String (playing) + " sending): " + names.joinIntoString (", ");
         const auto st = e.setupStatus();
         if (e.setupScriptAlive())
             line2 = "Live setup script: connected." + (st.getProperty ("message", "").toString().isNotEmpty() ? " Last action: " + st.getProperty ("message", "").toString() : juce::String());
@@ -56,7 +61,7 @@ public:
             line2 = "Live setup script: not running. To place sends automatically, run Install.command again, then in Live open Settings > Link, Tempo & MIDI and choose RefDeckSetup as a Control Surface (input and output: None). Or put RefDeck Send on tracks by hand.";
         if (message.isNotEmpty()) line2 = message + "  " + line2;
         if (sends.size() >= 2)
-            if (auto d = e.document(); d != nullptr && d != canvas.doc) { canvas.doc = d; layoutCanvas(); }
+            if (auto d = e.document(); d != nullptr && d != canvas.doc && d != shownDoc) { canvas.doc = d; shownDoc = d; layoutCanvas(); }
         repaint (0, 0, getWidth(), headerH);
     }
 
@@ -64,7 +69,7 @@ public:
     {
         g.fillAll (Theme::bg);
         auto r = getLocalBounds().removeFromTop (headerH).reduced (6, 4);
-        r.removeFromTop (buttonsH + 6);
+        r.removeFromTop (buttonsH + 6 + (headerH - 92));   // past the button row(s)
         g.setFont (Theme::font (12.5f));
         g.setColour (Theme::text);   g.drawFittedText (line1, r.removeFromTop (20), juce::Justification::centredLeft, 1);
         g.setColour (Theme::textDim); g.drawFittedText (line2, r.removeFromTop (34), juce::Justification::topLeft, 2);
@@ -72,21 +77,36 @@ public:
 
     void resized() override
     {
+        // one row when it fits; on narrower windows the options move to a second row so Clear and Pause never get squeezed out
+        const bool twoRows = getWidth() < kOneRowWidth;
+        headerH = twoRows ? 92 + buttonsH + 6 : 92;
         auto r = getLocalBounds();
         auto head = r.removeFromTop (headerH).reduced (6, 4);
         auto row = head.removeFromTop (buttonsH);
         addBtn.setBounds (row.removeFromLeft (160)); row.removeFromLeft (6);
         removeBtn.setBounds (row.removeFromLeft (110)); row.removeFromLeft (10);
+        resetBtn.setBounds (row.removeFromRight (130)); row.removeFromRight (6);
+        pauseBtn.setBounds (row.removeFromRight (130)); row.removeFromRight (10);
+        if (twoRows) { head.removeFromTop (6); row = head.removeFromTop (buttonsH); }
         skipMutedBtn.setBounds (row.removeFromLeft (150)); row.removeFromLeft (4);
         skipEmptyBtn.setBounds (row.removeFromLeft (150)); row.removeFromLeft (4);
-        groupsBtn.setBounds (row.removeFromLeft (130)); row.removeFromLeft (12);
-        resetBtn.setBounds (row.removeFromRight (130)); row.removeFromRight (6);
-        pauseBtn.setBounds (row.removeFromRight (130));
+        groupsBtn.setBounds (row.removeFromLeft (130));
         viewport.setBounds (r.reduced (6, 2));
         layoutCanvas();
+        repaint();
     }
 
 private:
+    void clearResults()
+    {
+        proc.phaseEngine.reset();
+        shownDoc.reset();
+        canvas.doc = std::make_shared<refdeck::Document> (instructions());   // the old findings go away at once
+        layoutCanvas();
+        message = "Phasing results cleared (also gone from the mix report). Play the song from the start to measure again.";
+        tick();
+    }
+
     void request (const juce::String& action)
     {
         proc.phaseEngine.requestSetup (action, skipMutedBtn.getToggleState(), skipEmptyBtn.getToggleState(), groupsBtn.getToggleState());
@@ -112,15 +132,18 @@ private:
         d.bullet ("In Live, press Add sends to tracks (the RefDeck Setup script places them; see the line above if it isn't running). In other DAWs, put RefDeck Send last on each track by hand.");
         d.bullet ("Play the song from the start. RefDeck lines the tracks up by song position and measures every pair.");
         d.bullet ("It lists tracks that cancel each other (with the bars and the fix), the same sound on two tracks (offset and polarity), and tracks stacking up their peaks.");
+        d.bullet ("After changing the mix, press Clear results and play the song again. Clear results also takes the phasing findings out of the mix report; the sends stay where they are.");
         d.bullet ("Press Remove sends when you're done, before you archive or share the project.");
         return d;
     }
 
     RefDeckProcessor& proc;
-    juce::TextButton addBtn { "Add sends to tracks" }, removeBtn { "Remove sends" }, resetBtn { "Reset analysis" }, pauseBtn { "Pause analysis" };
+    juce::TextButton addBtn { "Add sends to tracks" }, removeBtn { "Remove sends" }, resetBtn { "Clear results" }, pauseBtn { "Pause analysis" };
     juce::ToggleButton skipMutedBtn { "Skip muted tracks" }, skipEmptyBtn { "Skip empty tracks" }, groupsBtn { "Include groups" };
     juce::Viewport viewport;
     ReportCanvas canvas;
     juce::String line1, line2, message;
-    static constexpr int headerH = 92, buttonsH = 26;
+    std::shared_ptr<refdeck::Document> shownDoc;
+    int headerH = 92;
+    static constexpr int buttonsH = 26, kOneRowWidth = 1050;
 };
