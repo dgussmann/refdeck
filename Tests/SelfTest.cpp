@@ -533,6 +533,16 @@ int main()
             std::printf ("    (%s)\n", act.substr (0, 140).c_str());
             check (act.find ("Let Sub own this range: high-pass Bass") != std::string::npos && act.find ("side-chained from Sub") != std::string::npos,
                    "phasing: the sub keeps the low end, the other track is high-passed", 0);
+            {   // a kick against a sub: take turns (duck the sub), never high-pass the kick at its fundamental
+                PhaseAnalyser pk; pk.prepare (fsP);
+                std::vector<PhaseTrack> t2 { { 1, "Snare A", 0 }, { 2, "Snare B", 0 }, { 3, "Sub", 0 }, { 4, "Kick", 0 }, { 5, "Pad", 0 } };
+                for (size_t s0 = 0; s0 + (size_t) pk.frameSize() <= n; s0 += (size_t) pk.hop())
+                    pk.addFrame ((double) s0 / fsP, t2, { A.data() + s0, B.data() + s0, C.data() + s0, D.data() + s0, E.data() + s0 });
+                std::vector<ReportFinding> f2; pk.document (po, &f2);
+                std::string a2; for (auto& x : f2) if (x.finding.find ("Sub and Kick cancel") != std::string::npos) a2 = x.action;
+                check (a2.find ("Duck Sub under Kick") != std::string::npos && a2.find ("high-pass Kick with a steep") == std::string::npos,
+                       "phasing: kick against sub - duck the sub, keep the kick's fundamental", 0);
+            }
             check (phaseRole ("2-Sub Fm") == 2 && phaseRole ("76-KIS1_140_D_Bass_Orbital_02") == 0 && phaseRole ("4b Punch Kick") == 1, "phasing: low-end roles from track names", 0);
         }
         {

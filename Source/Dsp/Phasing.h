@@ -299,7 +299,14 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt, std::vector
             if (phaseRole (B) > phaseRole (A)) std::swap (keep, give);
             const double cut = std::clamp (std::round (centre[g.back().b] * 1.6 / 10.0) * 10.0, 60.0, 120.0);   // just above the cancelling range, never into the bass body
             const bool clearOwner = phaseRole (A) != phaseRole (B);
-            std::string fix = fc < 180
+            const bool kickVsSub = std::min (phaseRole (A), phaseRole (B)) == 1 && std::max (phaseRole (A), phaseRole (B)) == 2;
+            const std::string kickN = phaseRole (A) == 1 ? A : B, subN = phaseRole (A) == 2 ? A : B;
+            std::string fix = fc < 180 && kickVsSub
+                ? "A kick and a sub always share the bottom octave; the job is to take turns, not to cut either one's fundamental. Duck " + subN + " under " + kickN
+                  + " with a sidechain compressor or volume shaper (3-6 dB, fast attack, release of about 50-100 ms) so each hit owns its moment, and high-pass "
+                  + kickN + " gently below its fundamental (about 30-35 Hz, 12-24 dB/oct) so its tail doesn't hum under the sub. Tuning the kick to the song's key "
+                  "(or to the sub's root note) makes the two reinforce rather than cancel. A polarity flip only helps when the cancellation is the same on every hit."
+                : fc < 180
                 ? std::string (clearOwner ? "Let " + keep + " own this range" : "Let one of them own this range (here " + keep + ")")
                   + ": high-pass " + give + " with a steep low cut (about 48 dB/oct) at about " + hz (cut) + ", so only " + keep + " carries it. "
                   "If " + give + " needs some of its low end, duck just its lows under " + keep + " instead (a dynamic EQ or multiband band below about " + hz (cut)
