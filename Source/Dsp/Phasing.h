@@ -14,6 +14,7 @@
 #include "Report.h"
 #include <array>
 #include <map>
+#include <set>
 
 namespace refdeck
 {
@@ -39,7 +40,38 @@ struct PhaseDocOptions
     double bpm = 0; int timeSigNum = 4, timeSigDen = 4;
     int sendsConnected = 0;
     bool volumesKnown = false;
+    // Live's group structure (track name -> its group, "" at the top) from the setup script. When a group has a RefDeck Send
+    // of its own, a track inside it is compared with tracks outside it through the group's output - after the group's EQ,
+    // filters and dynamics - because that is what reaches the master. Tracks inside the same group are still compared directly.
+    std::map<std::string, std::string> parentOf;
+    int groupsMeasured = 0, groupsTotal = 0;
 };
+
+// Should the pair (a, b) be judged? No when one sits inside the other (a group is its tracks' sum), and no when either one
+// sits inside a group that is measured itself, below the level the two share: that group's pair stands for it.
+inline bool phasePairJudged (const std::string& a, const std::string& b, const std::map<std::string, std::string>& parentOf,
+                             const std::set<std::string>& measured)
+{
+    auto chain = [&] (const std::string& n)
+    {
+        std::vector<std::string> c;
+        auto it = parentOf.find (n);
+        for (int guard = 0; it != parentOf.end() && ! it->second.empty() && guard < 32; ++guard) { c.push_back (it->second); it = parentOf.find (it->second); }
+        return c;   // nearest group first
+    };
+    const auto ca = chain (a), cb = chain (b);
+    if (std::find (ca.begin(), ca.end(), b) != ca.end() || std::find (cb.begin(), cb.end(), a) != cb.end()) return false;
+    auto below = [&] (const std::vector<std::string>& mine, const std::vector<std::string>& other)
+    {
+        for (auto& g : mine)
+        {
+            if (std::find (other.begin(), other.end(), g) != other.end()) return false;   // reached the shared group
+            if (measured.count (g)) return true;                                          // a measured group stands in
+        }
+        return false;
+    };
+    return ! below (ca, cb) && ! below (cb, ca);
+}
 
 class PhaseAnalyser
 {
@@ -219,6 +251,13 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt, std::vector
     d.para ("Compares your tracks with each other, using a RefDeck Send on each track. " +
             std::to_string (opt.sendsConnected) + (opt.sendsConnected == 1 ? " send is" : " sends are") + " connected; " +
             std::to_string ((int) names.size()) + " tracks measured over " + time (seconds) + " of playback.");
+    if (opt.groupsTotal > 0)
+        d.small (opt.groupsMeasured > 0
+            ? std::to_string (opt.groupsMeasured) + " of " + std::to_string (opt.groupsTotal) + " groups have a RefDeck Send: a track inside one of them is compared with "
+              "tracks outside it through the group's output, after the group's EQ and processing - what actually reaches the master."
+              + (opt.groupsMeasured < opt.groupsTotal ? " Tracks in the other groups are compared before their group's processing." : "")
+            : "Tracks are compared before their group's processing (EQ, filters, compression on the group bus), so a clash a group already fixes still shows here. "
+              "To compare through the groups: tick Include groups, then press Add sends to tracks.");
     if (frames < 20 || names.size() < 2)
     {
         d.para (names.size() < 2 ? "Put RefDeck Send on at least two tracks (Add sends to tracks does it for you in Live), then play the song."
@@ -230,8 +269,15 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt, std::vector
     struct Row { double score; std::vector<std::string> cells; ReportFinding rf; };
     std::vector<Row> cancelRows, stackRows, doubleRows;
     std::vector<std::pair<uint64_t, uint64_t>> doubled;
+    std::set<std::string> measured;
+    for (const auto& [id, n] : names) measured.insert (n);
     for (const auto& [key, ps] : pairs)
     {
+        if (! opt.parentOf.empty())
+        {
+            auto na = names.find (key.first), nb = names.find (key.second);
+            if (na != names.end() && nb != names.end() && ! phasePairJudged (na->second, nb->second, opt.parentOf, measured)) continue;
+        }
         // doubled sound first: it explains both cancelling and stacking
         const bool isDouble = ps.bothBroad >= 20 && ps.dbl >= 20 && ps.dbl >= 0.3 * ps.bothBroad;
         if (isDouble)

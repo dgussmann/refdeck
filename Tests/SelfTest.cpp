@@ -543,6 +543,23 @@ int main()
                 check (a2.find ("Duck Sub under Kick") != std::string::npos && a2.find ("high-pass Kick with a steep") == std::string::npos,
                        "phasing: kick against sub - duck the sub, keep the kick's fundamental", 0);
             }
+            {   // a group with its own send stands in for its tracks against tracks outside it; tracks inside one group still meet
+                PhaseAnalyser pg; pg.prepare (fsP);
+                // Bass sits in the group "Mid Bass"; the group's output (here the unrelated pad = the bass after a low cut) is measured too
+                std::vector<PhaseTrack> t3 { { 1, "Snare A", 0 }, { 2, "Snare B", 0 }, { 3, "Sub", 0 }, { 4, "Bass", 0 }, { 5, "Mid Bass", 0 } };
+                for (size_t s0 = 0; s0 + (size_t) pg.frameSize() <= n; s0 += (size_t) pg.hop())
+                    pg.addFrame ((double) s0 / fsP, t3, { A.data() + s0, B.data() + s0, C.data() + s0, D.data() + s0, E.data() + s0 });
+                PhaseDocOptions og = po;
+                og.parentOf = { { "Snare A", "Drums" }, { "Snare B", "Drums" }, { "Drums", "" }, { "Sub", "" }, { "Bass", "Mid Bass" }, { "Mid Bass", "" } };
+                og.groupsTotal = 2; og.groupsMeasured = 1;
+                std::vector<ReportFinding> f3; auto d3 = pg.document (og, &f3);
+                bool subBass = false, snares = false;
+                for (auto& x : f3) { if (x.finding.find ("Sub and Bass") != std::string::npos || x.finding.find ("Bass and Sub") != std::string::npos) subBass = true;
+                                     if (x.finding.find ("Snare A and Snare B") != std::string::npos) snares = true; }
+                check (! subBass && snares, "phasing: a measured group stands in for its tracks; tracks in one group still compared", 0);
+                check (phasePairJudged ("Bass", "Mid Bass", og.parentOf, { "Bass", "Mid Bass" }) == false
+                       && phasePairJudged ("Bass", "Sub", og.parentOf, { "Bass", "Sub" }) == true, "phasing: pair rules (group vs its own track; no group send)", 0);
+            }
             check (phaseRole ("2-Sub Fm") == 2 && phaseRole ("76-KIS1_140_D_Bass_Orbital_02") == 0 && phaseRole ("4b Punch Kick") == 1, "phasing: low-end roles from track names", 0);
         }
         {

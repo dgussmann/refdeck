@@ -112,7 +112,7 @@ public:
                     {
                         const auto& t = reader.track (idx[k]);
                         if (muted.count (t.name) != 0) continue;            // a muted track can't cancel anything
-                        if (groups.count (t.name) != 0) continue;           // a group is its tracks' sum: it would "double" each of them
+                        // a group is its tracks' sum: measured too, the report compares it only with tracks outside it
                         if (isPreName (t.name)) continue;                   // a Pre send is the same track before its devices
                         auto it = fader.find (t.name);
                         tracks.push_back ({ t.owner, t.name, it != fader.end() ? it->second : 0.0 });
@@ -169,6 +169,13 @@ public:
                 o.timeSigDen = getTimeSigDen ? getTimeSigDen() : 4;
                 { const juce::ScopedLock sl (lock); o.sendsConnected = (int) sendList.size(); }
                 o.volumesKnown = volumesKnown;
+                o.parentOf = parentOf;
+                o.groupsTotal = (int) groups.size();
+                {
+                    std::set<std::string> sendNames;
+                    for (int i = 0; i < refdeck::bus::kSlots; ++i) if (reader.track (i).owner != 0) sendNames.insert (reader.track (i).name);
+                    for (auto& g : groups) if (sendNames.count (g) != 0) ++o.groupsMeasured;
+                }
                 std::vector<refdeck::ReportFinding> fnd;
                 auto d = std::make_shared<refdeck::Document> (analyser.document (o, &fnd));
                 const juce::ScopedLock sl (lock);
