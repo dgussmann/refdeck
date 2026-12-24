@@ -747,6 +747,12 @@ int main()
             std::printf ("    (%s)\n", why.c_str());
             check (why.find ("12 RefDeck Sends are connected") != std::string::npos, "guide report: says why per-track data is missing", 0);
         }
+        {   // a stray frame far past the song (the playhead jumped) doesn't stretch "Whole song"
+            LaneStore sx;
+            for (int i = 0; i < 600; ++i) sx.add ("Main", i, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true }, 0, true);
+            sx.add ("Main", 12000, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true }, 0, true);
+            check (sx.extentSec() > 1000.0 && std::abs (sx.contentExtentSec() - 600 * kLaneHopSec) < 0.5, "lanes: whole-song view ignores stray frames", sx.contentExtentSec());
+        }
         LaneStore e2; e2.add ("Kick", 5, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true });
         check (e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).needsMain && e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).framesUsed == 0,
                "lanes: peaks need the main output", 0);

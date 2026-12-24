@@ -142,11 +142,26 @@ class RefDeckSetup(ControlSurface):
             return "frozen"
         if skip_muted and t.mute:
             return "muted"
-        if skip_empty and not self._has_clips(t):
-            return "empty"
+        if skip_empty and not getattr(t, "is_foldable", False) and not self._has_clips(t):
+            return "empty"                       # groups hold no clips of their own: if you asked for groups, you get them
         return None
 
+    def _children(self, g):
+        # tracks inside group g, at any depth
+        out = []
+        for t in self.song().tracks:
+            p = t.group_track if getattr(t, "is_grouped", False) else None
+            while p is not None:
+                if p == g:
+                    out.append(t)
+                    break
+                p = p.group_track if getattr(p, "is_grouped", False) else None
+        return out
+
     def _has_clips(self, t):
+        if getattr(t, "is_foldable", False):
+            # a group holds no clips of its own: it is "empty" only if every track inside it is
+            return any(self._has_clips(c) for c in self._children(t) if not getattr(c, "is_foldable", False))
         try:
             if len(t.arrangement_clips) > 0:
                 return True

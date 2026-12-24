@@ -265,9 +265,34 @@ public:
     double extentSec() const
     {
         std::lock_guard<std::mutex> lk (m);
+        return extentSecUnlocked();
+    }
+    double extentSecUnlocked() const
+    {
         size_t n = 0;
         for (auto& [k, l] : lanes) if (! l.isRef) for (size_t i = l.frames.size(); i > n; --i) if (l.frames[i - 1].valid) { n = i; break; }
         return n * kLaneHopSec;
+    }
+
+    // Like extentSec, but ignores a few stray frames far past the song (a jump of the playhead): the song ends where the
+    // last stretch with real content ends - at least 2 s of frames within 10 s.
+    double contentExtentSec() const
+    {
+        std::lock_guard<std::mutex> lk (m);
+        size_t n = 0;
+        for (auto& [k, l] : lanes) if (! l.isRef) n = std::max (n, l.frames.size());
+        if (n == 0) return 0.0;
+        std::vector<char> cnt (n, 0);
+        for (auto& [k, l] : lanes) if (! l.isRef) for (size_t i = 0; i < l.frames.size(); ++i) if (l.frames[i].valid) cnt[i] = 1;
+        const int64_t W = (int64_t) std::llround (10.0 / kLaneHopSec), need = (int64_t) std::llround (2.0 / kLaneHopSec);
+        int64_t run = 0, j = (int64_t) n - 1;
+        for (int64_t i = (int64_t) n - 1; i >= 0; --i)
+        {
+            run += cnt[(size_t) i];
+            if (j - i + 1 > W) { run -= cnt[(size_t) j]; --j; }
+            if (run >= need) { for (int64_t k = j; k >= i; --k) if (cnt[(size_t) k]) return (double) (k + 1) * kLaneHopSec; }
+        }
+        return extentSecUnlocked();
     }
 
     // one column per pixel for t0..t1 seconds

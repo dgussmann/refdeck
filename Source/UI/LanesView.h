@@ -152,7 +152,7 @@ public:
                 g.setColour (Theme::filter); g.fillRect (r.removeFromLeft (16).withSizeKeepingCentre (12, 2));
                 g.setColour (Theme::textDim); g.drawText ("before", r.removeFromLeft (56).withTrimmedLeft (4), juce::Justification::centredLeft);
             }
-            g.drawText ("Shift-drag: select a stretch (stats and reference compare use it), click: clear. Wheel: zoom, drag: scroll",
+            g.drawText ("Drag the bar ruler down/up to zoom, sideways to scroll; double-click it for the whole song. Shift-drag: select a stretch",
                         r, juce::Justification::centredRight);
         }
     }
@@ -174,16 +174,25 @@ public:
     }
 
     // ---- mouse: zoom, scroll, hover ----
-    void mouseMove (const juce::MouseEvent& e) override { hoverX = graphArea().contains (e.getPosition()) ? e.x : -1; repaint(); }
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        hoverX = graphArea().contains (e.getPosition()) ? e.x : -1;
+        // the ruler zooms like Live's: drag down to zoom in, up to zoom out, sideways to scroll
+        setMouseCursor (rulerArea().contains (e.getPosition()) ? juce::MouseCursor::UpDownLeftRightResizeCursor : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
     void mouseExit (const juce::MouseEvent&) override { hoverX = -1; repaint(); }
     void mouseDown (const juce::MouseEvent& e) override
     {
-        dragStartX = e.x; dragStartView = viewStart;
+        dragStartX = e.x; dragStartY = e.y; dragStartView = viewStart; dragStartLen = viewLen;
+        rulerDrag = rulerArea().contains (e.getPosition());
+        if (rulerDrag) { dragAnchor = timeFor ((float) e.x); selecting = false; return; }
         selecting = e.mods.isShiftDown() && graphArea().contains (e.getPosition());
         if (selecting) { selStart = selEnd = timeFor ((float) e.x); }
     }
     void mouseUp (const juce::MouseEvent& e) override
     {
+        if (rulerDrag) { rulerDrag = false; updateStats(); repaint(); return; }
         if (selecting)
         {
             selecting = false;
@@ -198,13 +207,24 @@ public:
     }
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (rulerDrag)
+        {
+            // down = zoom in (fewer bars), up = zoom out (more bars), keeping the bar under the mouse in place; sideways scrolls
+            const auto area = graphArea();
+            const double f = std::pow (2.0, (dragStartY - e.y) / 60.0);   // 60 px = twice / half as many bars
+            viewLen = juce::jlimit (minViewSec(), 3600.0, dragStartLen * f);
+            viewStart = juce::jmax (0.0, dragAnchor - ((double) e.x - area.getX()) * viewLen / juce::jmax (1, area.getWidth()));
+            followBtn.setToggleState (false, juce::dontSendNotification);
+            repaint();
+            return;
+        }
         if (! graphArea().contains (e.getMouseDownPosition())) return;
         if (selecting) { selEnd = juce::jlimit (0.0, 3600.0, timeFor ((float) e.x)); hoverX = e.x; repaint(); return; }
         viewStart = juce::jmax (0.0, dragStartView - (e.x - dragStartX) * viewLen / juce::jmax (1, graphArea().getWidth()));
         followBtn.setToggleState (false, juce::dontSendNotification);
         hoverX = e.x; repaint();
     }
-    void mouseDoubleClick (const juce::MouseEvent& e) override { if (graphArea().contains (e.getPosition())) fit(); }
+    void mouseDoubleClick (const juce::MouseEvent& e) override { if (graphArea().contains (e.getPosition()) || rulerArea().contains (e.getPosition())) fit(); }
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
         const auto area = graphArea();
@@ -215,7 +235,7 @@ public:
         {
             const double at = timeFor ((float) e.x);
             const double f = std::pow (2.0, -w.deltaY * 2.0);
-            viewLen = juce::jlimit (4.0, 3600.0, viewLen * f);
+            viewLen = juce::jlimit (minViewSec(), 3600.0, viewLen * f);
             viewStart = juce::jmax (0.0, at - (e.x - area.getX()) * viewLen / area.getWidth());
         }
         updateStats(); repaint();
@@ -270,7 +290,9 @@ private:
     float fontScale() const { return juce::jlimit (0.9f, 1.3f, scale); }
     int buttonsH() const { return (int) (26 * fontScale()); }
     int lanesTop() const { return 4 + buttonsH() + 4 + 20; }
-    int rulerH() const { return (int) (18 * fontScale()); }
+    int rulerH() const { return (int) (22 * fontScale()); }
+    juce::Rectangle<int> rulerArea() const { const auto a = graphArea(); return { a.getX(), lanesTop(), a.getWidth(), rulerH() }; }
+    double minViewSec() const { return juce::jmax (2.0, secPerBar()); }   // at least one bar
     int legendH() const { return (int) (20 * fontScale()); }
     int labelW() const { return (int) (200 * fontScale()); }
     juce::Rectangle<int> graphArea() const
@@ -322,7 +344,19 @@ private:
         }
     }
 
-    // every lane's menu: Main, then every track that has a send now or has been captured before
+    // every lane's menu: Main and the breakdowns, references, then this set's groups and tracks in Live's order
+    // (groups first, marked), then anything captured earlier that isn't in the set any more
+    static juce::String baseTrackName (const juce::String& n)
+    {
+        auto b = n.endsWith (" [pre]") ? n.dropLastCharacters (6) : n;
+        // "Name (2)" is the second track with that name
+        if (b.endsWithChar (')'))
+        {
+            const int open = b.lastIndexOf (" (");
+            if (open > 0 && b.substring (open + 2, b.length() - 1).containsOnly ("0123456789")) b = b.substring (0, open);
+        }
+        return b;
+    }
     void refreshSourceMenus()
     {
         juce::StringArray names;
@@ -332,25 +366,73 @@ private:
         juce::StringArray tracks;
         for (auto& i : proc.laneStore.list()) if (! i.isMain && ! i.isRef) tracks.addIfNotAlreadyThere (juce::String::fromUTF8 (i.name.c_str()));
         for (auto& s : proc.phaseEngine.sends()) if (s.name.isNotEmpty()) tracks.addIfNotAlreadyThere (s.name);
-        tracks.sortNatural();
-        names.addArray (tracks);
-        const auto key = names.joinIntoString ("\n");
+
+        // Live's track order and which tracks are groups, from the RefDeckSetup script
+        std::map<juce::String, int> order;
+        std::set<juce::String> groupNames;
+        const auto st = proc.phaseEngine.setupStatus();
+        if (auto* arr = st.getProperty ("tracks", {}).getArray())
+            for (int k = 0; k < arr->size(); ++k)
+            {
+                const auto nm = (*arr)[k].getProperty ("name", "").toString();
+                if (order.count (nm) == 0) order[nm] = k;
+                if ((bool) (*arr)[k].getProperty ("isGroup", false)) groupNames.insert (nm);
+            }
+        for (auto& i : proc.laneStore.list()) if (i.isGroup) groupNames.insert (baseTrackName (juce::String::fromUTF8 (i.name.c_str())));
+
+        juce::StringArray groups, inSet, older;
+        for (auto& t : tracks)
+        {
+            const auto b = baseTrackName (t);
+            if (groupNames.count (b) != 0 && (order.empty() || order.count (b) != 0)) groups.add (t);
+            else if (order.count (b) != 0) inSet.add (t);
+            else older.add (t);
+        }
+        auto byLive = [&] (juce::StringArray& a)
+        {
+            std::stable_sort (a.begin(), a.end(), [&] (const juce::String& x, const juce::String& y)
+            {
+                const auto bx = baseTrackName (x), by = baseTrackName (y);
+                const int ox = order.count (bx) ? order[bx] : std::numeric_limits<int>::max(), oy = order.count (by) ? order[by] : std::numeric_limits<int>::max();
+                if (ox != oy) return ox < oy;
+                return x.compareNatural (y) < 0;   // the same track: plain before [pre], "Name" before "Name (2)"
+            });
+        };
+        byLive (groups); byLive (inSet); older.sortNatural();
+
+        std::vector<int> breaks { 1, 4, names.size() };     // separators before these menu positions
+        names.addArray (groups);
+        breaks.push_back (names.size());
+        names.addArray (inSet);
+        breaks.push_back (names.size());
+        names.addArray (older);
+        menuGroups = groupNames;
+
+        const auto key = names.joinIntoString ("\n") + "|" + juce::String (groups.size()) + "|" + juce::String (inSet.size());
         if (key == menuKey) return;
         menuKey = key; menuNames = names;
         for (int i = 0; i < (int) lanes.size(); ++i)
         {
             auto& b = *lanes[(size_t) i].box;
             b.clear (juce::dontSendNotification);
+            int prevBreak = -1;
             for (int k = 0; k < names.size(); ++k)
             {
-                if (k == 1) b.addSeparator();
-                if (k == 4) b.addSeparator();
-                b.addItem (displayName (names[k]), k + 1);
+                for (int br : breaks) if (br == k && k > 0 && k < names.size() && br != prevBreak) { b.addSeparator(); prevBreak = br; }
+                if (k == names.size() - older.size() && older.size() > 0) b.addSectionHeading ("Captured earlier (not in this set)");
+                else if (k == names.size() - older.size() - inSet.size() - groups.size() && groups.size() > 0) b.addSectionHeading ("Groups");
+                else if (k == names.size() - older.size() - inSet.size() && inSet.size() > 0) b.addSectionHeading ("Tracks (Live's order)");
+                b.addItem (menuLabel (names[k]), k + 1);
             }
             const int idx = names.indexOf (proc.laneSources[i]);
             if (idx >= 0) b.setSelectedId (idx + 1, juce::dontSendNotification);
             else if (proc.laneSources[i].isNotEmpty()) b.setText (proc.laneSources[i] + " (not connected)", juce::dontSendNotification);
         }
+    }
+    juce::String menuLabel (const juce::String& n) const
+    {
+        const auto d = displayName (n);
+        return menuGroups.count (baseTrackName (n)) != 0 ? d + "  (group)" : d;
     }
 
     juce::String nextUnusedSource() const
@@ -361,7 +443,7 @@ private:
 
     void fit()
     {
-        const double ext = proc.laneStore.extentSec();
+        const double ext = proc.laneStore.contentExtentSec();   // ignores stray frames far past the song
         viewStart = 0; viewLen = juce::jmax (16.0, ext * 1.02);
         everFitted = ext > 0;
         updateStats(); repaint();
@@ -680,6 +762,13 @@ private:
             g.setColour (Theme::grid.brighter (0.4f)); g.drawVerticalLine (x, (float) ruler.getY() + 6, (float) ruler.getBottom());
             g.setColour (Theme::textDim); g.drawText (juce::String (b + 1), x + 3, ruler.getY(), 40, ruler.getHeight(), juce::Justification::centredLeft);
         }
+        // how much is on screen
+        const double b0 = viewStart / spb + 1.0, nBars = viewLen / spb;
+        const juce::String shown = "Bars " + juce::String ((int) std::floor (b0)) + "-" + juce::String ((int) std::floor (b0 + nBars))
+                                   + "  (" + juce::String (nBars, nBars < 10 ? 1 : 0) + " bars)";
+        auto tag = ruler.removeFromRight (juce::jmin (ruler.getWidth() / 3, (int) (190 * fontScale()))).reduced (2, 2);
+        g.setColour (Theme::panel.withAlpha (0.92f)); g.fillRoundedRectangle (tag.toFloat(), 3.0f);
+        g.setColour (rulerDrag ? Theme::text : Theme::textDim); g.drawText (shown, tag, juce::Justification::centredRight);
     }
 
     RefDeckProcessor& proc;
@@ -692,9 +781,12 @@ private:
     juce::ComboBox targetBox;
     std::vector<LaneUi> lanes;
     juce::StringArray menuNames;
+    std::set<juce::String> menuGroups;
     juce::String menuKey;
     std::vector<int> barLineXs;
-    double viewStart = 0, viewLen = 120, dragStartView = 0;
+    double viewStart = 0, viewLen = 120, dragStartView = 0, dragStartLen = 120, dragAnchor = 0;
+    bool rulerDrag = false;
+    int dragStartY = 0;
     int dragStartX = 0, hoverX = -1, statsTick = 0;
     bool everFitted = false;
     float scale = 1.0f;
