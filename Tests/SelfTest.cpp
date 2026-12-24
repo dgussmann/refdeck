@@ -11,6 +11,7 @@
 #include "Dsp/Compare.h"
 #include "Dsp/Lanes.h"
 #include "Dsp/ClaudeBrief.h"
+#include "Dsp/GuideReport.h"
 #include "Bus/BusReader.h"
 #include <random>
 #include <cstdio>
@@ -357,6 +358,30 @@ int main()
             loudOpt.peakOwners = { { "4b Punch Kick", 0.17f }, { "21 Movement Bass", 0.16f }, { "13 saw square", 0.11f } };
             loudRec (m2, fi, ac, pr);
             check (has (ac, "21 Movement Bass 16%") && has (ac, "hardly reach it") && ! has (ac, "clipping on the kick and snare"), "report: peak trimming aimed at the tracks that own the peaks", 0);
+            // 2b2) the mix guide report: the method's checks, with the problems it can measure flagged
+            {
+                AudioProfile m = m2;
+                for (auto& o : m.octaves) if (std::abs (o.centre - 4000.0) < 500.0) o.relDb += 5.0f;
+                m.widthLow = 0.20f; m.truePeak = 0.2f;
+                auto doc = buildGuideReport (m, rr, ReportOptions(), nullptr);
+                auto rowOf = [&] (const char* check) -> std::vector<std::string>
+                {
+                    for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[1] == "Check")
+                        for (auto& r : b.rows) if (r[1] == check) return r;
+                    return {};
+                };
+                auto harsh = rowOf ("Harsh upper mids"), mono = rowOf ("Low end in mono"), tp = rowOf ("True peak and ceiling"), fnd = rowOf ("Foundation (peaks and low end)"),
+                     stress = rowOf ("Limiter stress test");
+                if (harsh.size() == 5) std::printf ("    (%s | %s)\n", harsh[2].c_str(), harsh[3].c_str()); else std::printf ("    (no harsh row)\n");
+                check (harsh.size() == 5 && harsh[2] == "Fix" && has (harsh[3], "+5.0 dB") && has (harsh[4], "More than about 3 dB"),
+                       "guide report: harsh upper mids flagged with the method's fix", 0);
+                check (mono.size() == 5 && mono[2] == "Fix" && tp.size() == 5 && tp[2] == "Fix" && fnd.size() == 5 && fnd[2] == "Not measured" && stress.size() == 5,
+                       "guide report: low end in mono, true peak, foundation needs sends, stress test present", 0);
+                auto ok = buildGuideReport (m2, rr, ReportOptions(), nullptr);
+                bool anyFix = false;
+                for (auto& b : ok.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[1] == "Check") for (auto& r : b.rows) if (r[2] == "Fix" && r[1] != "True peak and ceiling") anyFix = true;
+                std::printf ("    (guide on a matching mix: %s)\n", anyFix ? "has fixes" : "no fixes");
+            }
             // 2c) the Dynamics recommendation uses the same drum-aware advice: hard-clipped drums are never told to clip again
             {
                 ReportOptions o; o.drumHitCrest = { { "4b Punch Kick", 4.1f } };
@@ -651,6 +676,18 @@ int main()
                    "brief: the report as Markdown", 0);
             LaneStore none;
             check (buildClaudeBrief (rep, none, BriefOptions()).find ("No per-track data") != std::string::npos, "brief: says when there's no per-track data", 0);
+        }
+        // the mix guide report reads the foundation from the lanes: the kick owns the peaks and carries the low end
+        {
+            AudioProfile gm; gm.integrated = -10.0f; gm.seconds = 30.0; gm.stP95 = -8.0f; gm.stP10 = -12.0f; gm.lra = 5.0f; gm.truePeak = -1.0f;
+            std::vector<NamedProfile> gr { { "Ref", gm, 180.0 } };
+            auto doc = buildGuideReport (gm, gr, ReportOptions(), &st);
+            std::string peakRow, vuRow;
+            for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[1] == "Check")
+                for (auto& r : b.rows) { if (r[1] == "Peak order (gain staging)") peakRow = r[2] + " | " + r[3]; if (r[1] == "Foundation low end (VU)") vuRow = r[2] + " | " + r[3]; }
+            std::printf ("    (%s)\n    (%s)\n", peakRow.c_str(), vuRow.c_str());
+            check (peakRow.rfind ("OK", 0) == 0 && peakRow.find ("Kick") != std::string::npos && vuRow.find ("Counted: Kick") != std::string::npos,
+                   "guide report: foundation peak order and low end from the lanes", 0);
         }
         LaneStore e2; e2.add ("Kick", 5, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true });
         check (e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).needsMain && e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).framesUsed == 0,

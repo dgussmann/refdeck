@@ -4,6 +4,7 @@
 #include "../Dsp/DocExport.h"
 #include "../Dsp/Compare.h"
 #include "../Dsp/ClaudeBrief.h"
+#include "../Dsp/GuideReport.h"
 #include "Theme.h"
 
 // Draws a report Document (headings, paragraphs, bullets, tables) in the dark theme.
@@ -291,6 +292,12 @@ public:
                               "and your Live track list - as text to paste into a Claude chat for AI recommendations");
         compareBtn.setTooltip ("Compare reference tracks with each other - one track or a group against another - and write a report on how they differ");
         addAndMakeVisible (scopeBox);
+        addAndMakeVisible (typeBox);
+        typeBox.addItemList ({ "RefDeck report", "Mix guide report" }, 1);
+        typeBox.setSelectedItemIndex (0, juce::dontSendNotification);
+        typeBox.setTooltip ("RefDeck report: RefDeck's own findings and recommendations. Mix guide report: walks your mix through the Mixing & Mastering "
+                            "Cheat Sheet Binder's workflow (foundation, problems, width, arc, limiter stress test, final checks) and measures each step");
+        typeBox.onChange = [this] { if (proc.reportEngine.lastReport != nullptr && ! lastWasComparison) createReport(); };
         addAndMakeVisible (viewport);
         viewport.setViewedComponent (&canvas, false);
         viewport.setScrollBarsShown (true, false);
@@ -388,6 +395,7 @@ public:
         auto head = r.removeFromTop (headerH).reduced (6, 4);
         auto row = head.removeFromTop (buttonsH);
         createBtn.setBounds (row.removeFromLeft (130)); row.removeFromLeft (6);
+        typeBox.setBounds (row.removeFromLeft (170)); row.removeFromLeft (6);
         scopeBox.setBounds (row.removeFromLeft (250)); row.removeFromLeft (12);
         pauseBtn.setBounds (row.removeFromLeft (120)); row.removeFromLeft (6);
         resetBtn.setBounds (row.removeFromLeft (120));
@@ -461,9 +469,10 @@ private:
                     if (const float c = proc.laneStore.hitCrest (i.name); c > 0) o.drumHitCrest.push_back ({ i.name, c });
                 }
         }
-        auto doc = std::make_shared<refdeck::Document> (refdeck::buildReport (mix, refs, o));
+        const bool guide = typeBox.getSelectedItemIndex() == 1;
+        auto doc = std::make_shared<refdeck::Document> (guide ? refdeck::buildGuideReport (mix, refs, o, &proc.laneStore) : refdeck::buildReport (mix, refs, o));
         // track-against-track phasing, when RefDeck Sends are measuring: insert it before "About these measurements"
-        if (proc.phaseEngine.sends().size() >= 2)
+        if (! guide && proc.phaseEngine.sends().size() >= 2)
             if (auto ph = proc.phaseEngine.document())
             {
                 std::vector<refdeck::DocBlock> add;
@@ -481,7 +490,7 @@ private:
         e.lastReport = doc;
         lastWasComparison = false;
         canvas.doc = doc;
-        message = "Report created from " + Theme::formatTime (mix.seconds).upToFirstOccurrenceOf (".", false, false) + " of your mix and "
+        message = juce::String (guide ? "Mix guide report" : "Report") + " created from " + Theme::formatTime (mix.seconds).upToFirstOccurrenceOf (".", false, false) + " of your mix and "
                   + juce::String ((int) refs.size()) + (refs.size() == 1 ? " reference." : " references.");
         resized();
         viewport.setViewPosition (0, 0);
@@ -605,7 +614,7 @@ private:
     juce::TextButton claudeBtn { "Copy for Claude" };
     CompareChooser chooserPanel { proc };
     bool lastWasComparison = false;
-    juce::ComboBox scopeBox;
+    juce::ComboBox scopeBox, typeBox;
     juce::Viewport viewport;
     ReportCanvas canvas;
     std::unique_ptr<juce::FileChooser> chooser;
