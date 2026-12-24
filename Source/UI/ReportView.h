@@ -24,7 +24,12 @@ private:
     {
         juce::AttributedString as;
         as.append (t, f, c);
-        as.setWordWrap (juce::AttributedString::byWord);
+        // a word wider than the box (a long track name like "76-KIS1_140_D_Bass_Orbital_02") would run into the next column:
+        // wrap such text by character instead
+        bool tooLong = false;
+        for (auto& word : juce::StringArray::fromTokens (t, " \n", ""))
+            if (juce::GlyphArrangement::getStringWidth (f, word) > std::max (10.0f, w)) { tooLong = true; break; }
+        as.setWordWrap (tooLong ? juce::AttributedString::byChar : juce::AttributedString::byWord);
         juce::TextLayout tl;
         tl.createLayout (as, std::max (10.0f, w));
         if (g != nullptr) tl.draw (*g, { x, y, w, tl.getHeight() });

@@ -18,6 +18,15 @@
 namespace refdeck
 {
 
+// Who should own the low end when two tracks cancel there: 2 = sub / 808, 1 = kick, 0 = anything else
+inline int phaseRole (std::string n)
+{
+    for (auto& c : n) c = (char) std::tolower ((unsigned char) c);
+    for (const char* k : { "sub", "808" }) if (n.find (k) != std::string::npos) return 2;
+    for (const char* k : { "kick", "kik", "bd " }) if (n.find (k) != std::string::npos) return 1;
+    return 0;
+}
+
 struct PhaseTrack
 {
     uint64_t    id = 0;        // stable per RefDeck Send instance
@@ -285,8 +294,17 @@ inline Document PhaseAnalyser::document (const PhaseDocOptions& opt, std::vector
             for (auto& x : g) { worst = std::min (worst, x.db); share = std::max (share, x.share); const auto& tt = ps.band[(size_t) x.b].times; times.insert (times.end(), tt.begin(), tt.end()); }
             const auto w = loc.describe (times, winSec, 3);
             const double fc = centre[g.front().b];
+            // in the low end, one track should own the range: a sub keeps it over anything else, a kick over a bass
+            std::string keep = A, give = B;
+            if (phaseRole (B) > phaseRole (A)) std::swap (keep, give);
+            const double cut = std::clamp (std::round (centre[g.back().b] * 1.6 / 10.0) * 10.0, 60.0, 120.0);   // just above the cancelling range, never into the bass body
+            const bool clearOwner = phaseRole (A) != phaseRole (B);
             std::string fix = fc < 180
-                ? "Flip the polarity of one of them (Utility: both phase buttons) and keep whichever sounds fuller. If it changes note by note, duck " + B + " under " + A + " with a sidechain compressor (3-6 dB, fast release) or high-pass the one that doesn't need this range."
+                ? std::string (clearOwner ? "Let " + keep + " own this range" : "Let one of them own this range (here " + keep + ")")
+                  + ": high-pass " + give + " with a steep low cut (about 48 dB/oct) at about " + hz (cut) + ", so only " + keep + " carries it. "
+                  "If " + give + " needs some of its low end, duck just its lows under " + keep + " instead (a dynamic EQ or multiband band below about " + hz (cut)
+                  + ", side-chained from " + keep + ", 3-6 dB, fast release). A polarity flip or a small time shift only helps when the cancellation is the same on "
+                  "every note; when it comes and goes with the notes, as it usually does, they don't hold."
                 : "Usually overlapping layers: nudge one by a few milliseconds (Track Delay), try flipping its polarity, or cut this range by 2-4 dB on the less important one so only one owns it.";
             ReportFinding rf;
             rf.area = "Track phasing";

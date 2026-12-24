@@ -529,6 +529,11 @@ int main()
             check (dblHigh && subFound, "phasing: findings handed to the mix report (1 ms copy = medium, with bars)", (double) pf.size());
             check (canc.find ("Sub + Bass") != std::string::npos && canc.find ("31 Hz to 125 Hz") != std::string::npos, "phasing: sub cancelled by the bass found in the low end", 0);
             check (all.find ("Pad") == std::string::npos, "phasing: unrelated track not flagged", 0);
+            std::string act; for (auto& x : pf) if (x.finding.find ("Sub and Bass cancel") != std::string::npos) act = x.action;
+            std::printf ("    (%s)\n", act.substr (0, 140).c_str());
+            check (act.find ("Let Sub own this range: high-pass Bass") != std::string::npos && act.find ("side-chained from Sub") != std::string::npos,
+                   "phasing: the sub keeps the low end, the other track is high-passed", 0);
+            check (phaseRole ("2-Sub Fm") == 2 && phaseRole ("76-KIS1_140_D_Bass_Orbital_02") == 0 && phaseRole ("4b Punch Kick") == 1, "phasing: low-end roles from track names", 0);
         }
         {
             // send bus: two writers in blocks, the second joining later in the song; the reader must line them up
