@@ -689,6 +689,32 @@ int main()
             check (peakRow.rfind ("OK", 0) == 0 && peakRow.find ("Kick") != std::string::npos && vuRow.find ("Counted: Kick") != std::string::npos,
                    "guide report: foundation peak order and low end from the lanes", 0);
         }
+        // the main lane keeps frames from earlier plays: the loudest stretch must be one the track lanes cover
+        {
+            LaneStore ls;
+            for (int i = 0; i < 3000; ++i)                       // main: 5 min, loudest at 150-180 s (played before the sends existed)
+                ls.add ("Main", i, LaneFrame { 0.5f, i >= 1500 && i < 1800 ? 0.3f : 0.05f, 0.05f, {}, true }, 0, true);
+            for (int i = 0; i < 600; ++i)                        // the sends only played the first minute
+                ls.add ("Kick", i, LaneFrame { 0.4f, 0.03f, 0.03f, {}, true });
+            const double old = ls.loudestStretch ("Main", 30.0), cov = ls.loudestStretchCovered ("Main", 30.0, { "Kick" });
+            check (old > 100.0 && cov >= 0.0 && cov <= 30.5, "lanes: loudest stretch covered by the track lanes", cov);
+            AudioProfile gm; gm.integrated = -10.0f; gm.seconds = 60.0; gm.stP95 = -8.0f; gm.stP10 = -12.0f; gm.lra = 5.0f; gm.truePeak = -1.0f;
+            std::vector<NamedProfile> gr { { "Ref", gm, 180.0 } };
+            auto doc = buildGuideReport (gm, gr, ReportOptions(), &ls);
+            bool measured = false;
+            for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[1] == "Check")
+                for (auto& r : b.rows) if (r[1] == "Peak order (gain staging)" && r[2] != "Not measured") measured = true;
+            check (measured, "guide report: finds the tracks when the main lane has older frames", 0);
+            // no track lanes yet but sends connected: the report says so, not "put sends on"
+            LaneStore only; for (int i = 0; i < 600; ++i) only.add ("Main", i, LaneFrame { 0.5f, 0.05f, 0.05f, {}, true }, 0, true);
+            ReportOptions o2; o2.sendsConnected = 12;
+            auto d2 = buildGuideReport (gm, gr, o2, &only);
+            std::string why;
+            for (auto& b : d2.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[1] == "Check")
+                for (auto& r : b.rows) if (r[1] == "Foundation (peaks and low end)") why = r[4];
+            std::printf ("    (%s)\n", why.c_str());
+            check (why.find ("12 RefDeck Sends are connected") != std::string::npos, "guide report: says why per-track data is missing", 0);
+        }
         LaneStore e2; e2.add ("Kick", 5, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true });
         check (e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).needsMain && e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).framesUsed == 0,
                "lanes: peaks need the main output", 0);

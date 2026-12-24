@@ -469,6 +469,8 @@ private:
                     if (const float c = proc.laneStore.hitCrest (i.name); c > 0) o.drumHitCrest.push_back ({ i.name, c });
                 }
         }
+        o.sendsConnected = (int) proc.phaseEngine.sends().size();
+        o.lanesPaused = proc.phaseEngine.lanesPaused.load();
         const bool guide = typeBox.getSelectedItemIndex() == 1;
         auto doc = std::make_shared<refdeck::Document> (guide ? refdeck::buildGuideReport (mix, refs, o, &proc.laneStore) : refdeck::buildReport (mix, refs, o));
         // track-against-track phasing, when RefDeck Sends are measuring: insert it before "About these measurements"
@@ -513,6 +515,8 @@ private:
         o.bpm = proc.getHostBpm(); o.timeSigNum = proc.getTimeSigNum(); o.timeSigDen = proc.getTimeSigDen();
         o.psrTarget = getPsrTarget ? getPsrTarget() : 8.0f;
         o.mixSeconds = e.mixProfile().seconds;
+        o.sendsConnected = (int) proc.phaseEngine.sends().size();
+        o.lanesPaused = proc.phaseEngine.lanesPaused.load();
         for (auto& r : e.referenceProfiles (onlyId)) o.referenceNames.push_back (r.name);
         if (auto* arr = proc.phaseEngine.setupStatus().getProperty ("tracks", {}).getArray())
             for (auto& t : *arr)

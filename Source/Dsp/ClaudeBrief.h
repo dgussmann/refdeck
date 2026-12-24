@@ -80,6 +80,8 @@ struct BriefOptions
     double mixSeconds = 0;
     std::vector<std::string> referenceNames;
     std::vector<BriefTrack> liveTracks;   // from the RefDeck Setup script in Live (empty when it isn't running)
+    int sendsConnected = -1;              // RefDeck Sends connected now (-1 = unknown)
+    bool lanesPaused = false;
 };
 
 // The whole text to paste into Claude. `report` is the rule-based report already built for the same data.
@@ -193,7 +195,8 @@ inline std::string buildClaudeBrief (const Document& report, const LaneStore& la
         s += table (0.0, extent, true);
         if (! mainName.empty())
         {
-            const double at = lanes.loudestStretch (mainName, 30.0);
+            std::vector<std::string> names; for (auto& i : tracks) if (! i.isGroup) names.push_back (i.name);
+            const double at = lanes.loudestStretchCovered (mainName, 30.0, names);
             if (at >= 0)
             {
                 s += "## Tracks in the loudest 30 seconds (" + (barSec > 0 ? "bars " + std::to_string (barOf (at)) + "-" + std::to_string (barOf (at + 30.0 - 0.001))
@@ -203,7 +206,12 @@ inline std::string buildClaudeBrief (const Document& report, const LaneStore& la
         }
     }
     else
-        s += "_No per-track data: put RefDeck Send on the tracks (Phasing page > Add sends to tracks) and play the song to include it._\n\n";
+    {
+        std::string why = o.lanesPaused ? "Lanes recording is paused (Lanes page > Record)."
+                        : o.sendsConnected > 0 ? std::to_string (o.sendsConnected) + " RefDeck Sends are connected, but no track lanes have been recorded yet - play the song."
+                        : "Put RefDeck Send on the tracks (Phasing page > Add sends to tracks) and play the song to include it.";
+        s += "_No per-track data: " + why + "_\n\n";
+    }
 
     s += "## RefDeck's report (rule-based)\n\n";
     s += documentToMarkdown (report, 2);

@@ -65,6 +65,9 @@ struct ReportOptions
     std::vector<std::pair<std::string, float>> drumHitCrest;
     // tracks that own the hits reaching the top of the main output, with their share (Lanes page, Peaks); empty = unknown
     std::vector<std::pair<std::string, float>> peakOwners;
+    // for explaining missing per-track data: RefDeck Sends connected now (-1 = unknown), and whether Lanes recording is paused
+    int sendsConnected = -1;
+    bool lanesPaused = false;
 };
 
 // tracks whose name says they're a kick or a snare / clap (the ones the loudness advice would clip)

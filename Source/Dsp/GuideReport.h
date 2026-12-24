@@ -67,18 +67,44 @@ inline Document buildGuideReport (const AudioProfile& mix, const std::vector<Nam
     // ---------- the loudest stretch, from the Lanes page (what the method calls "the loudest part of the song") ----------
     std::string mainName;
     std::vector<LaneStore::Info> tracks;
+    int nGroups = 0, nPre = 0;
     double loudAt = -1, loudLen = 30.0;
     if (lanes != nullptr)
     {
         for (auto& i : lanes->list())
         {
+            if (i.isRef || i.capturedSec <= 1.0) continue;
             if (i.isMain) mainName = i.name;
-            else if (! i.isRef && ! i.isGroup && i.capturedSec > 1.0 && i.name.find (" [pre]") == std::string::npos) tracks.push_back (i);
+            else if (i.name.find (" [pre]") != std::string::npos) ++nPre;
+            else if (i.isGroup) ++nGroups;
+            else tracks.push_back (i);
         }
         loudLen = std::min (30.0, std::max (2.0, lanes->extentSec() - 1.0));   // a short capture: its whole length
-        if (! mainName.empty()) loudAt = lanes->loudestStretch (mainName, loudLen);
+        std::vector<std::string> names; for (auto& i : tracks) names.push_back (i.name);
+        // the loudest stretch that the track lanes cover: the main lane can hold frames from plays before the sends existed
+        if (! mainName.empty() && ! names.empty())
+        {
+            loudAt = lanes->loudestStretchCovered (mainName, loudLen, names);
+            for (double len : { 20.0, 10.0, 5.0 })                     // the sends only caught part of a loud stretch
+                if (loudAt < 0 && len < loudLen) { loudLen = len; loudAt = lanes->loudestStretchCovered (mainName, loudLen, names); }
+        }
     }
     const bool perTrack = lanes != nullptr && loudAt >= 0 && ! tracks.empty();
+    // why there's no per-track data: say which link is missing
+    std::string whyNot;
+    if (! perTrack)
+    {
+        const std::string counts = " (Lanes holds: main output " + std::string (mainName.empty() ? "no" : "yes") + ", " + std::to_string (tracks.size()) + " tracks, "
+                                   + std::to_string (nGroups) + " groups" + (nPre ? ", " + std::to_string (nPre) + " pre sends" : std::string()) + ".)";
+        if (lanes == nullptr) whyNot = "No Lanes data available.";
+        else if (opt.lanesPaused) whyNot = "Lanes recording is paused: turn Record on on the Lanes page, then play the song." + counts;
+        else if (mainName.empty()) whyNot = "The main output hasn't been captured on the Lanes page: play the song with RefDeck on the master." + counts;
+        else if (tracks.empty() && opt.sendsConnected > 0)
+            whyNot = std::to_string (opt.sendsConnected) + " RefDeck Sends are connected, but no track lanes have been recorded from them yet - play the song "
+                     "(Lanes record from the sends while the song plays)." + counts;
+        else if (tracks.empty()) whyNot = "No RefDeck Sends have been recorded. Put RefDeck Send on the tracks (Phasing page > Add sends to tracks) and play the song." + counts;
+        else whyNot = "The track lanes and the main output were never captured at the same time - play the song again with RefDeck on the master and the sends on." + counts;
+    }
     struct T { std::string name; LaneStats st; double rmsAes; bool drum, bass; };
     std::vector<T> tl;
     if (perTrack)
@@ -90,7 +116,7 @@ inline Document buildGuideReport (const AudioProfile& mix, const std::vector<Nam
             tl.push_back ({ i.name, st, rmsAes, isKickOrSnareName (i.name), isBassName (i.name) });
         }
     const std::string where = perTrack ? " (loudest " + f (loudLen, 0) + " s, " + barsOf (loudAt, loudAt + loudLen) + ")" : "";
-    const std::string needSends = "Put RefDeck Send on the tracks (Phasing page > Add sends to tracks) and play the song to measure this.";
+    const std::string needSends = whyNot.empty() ? "Play the song with RefDeck on the master and the sends on." : whyNot;
 
     // ================= 1 Foundation =================
     if (! tl.empty())
@@ -156,7 +182,7 @@ inline Document buildGuideReport (const AudioProfile& mix, const std::vector<Nam
             add (0, "Foundation low end (VU)", "Not measured", "No bass or sub track found by name.", "Check by meter: kick and bass together around 0 to +3 VU for EDM.");
     }
     else
-        add (0, "Foundation (peaks and low end)", "Not measured", "No per-track data.", needSends);
+        add (0, "Foundation (peaks and low end)", "Not measured", "No per-track data for the loudest part of the song.", needSends);
 
     // ================= 2 Problems: tonal balance against the references =================
     const size_t nOct = mix.octaves.size();

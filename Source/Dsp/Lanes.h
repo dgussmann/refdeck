@@ -509,6 +509,34 @@ public:
         return best < 0 ? -1 : at * kLaneHopSec;
     }
 
+    // Like loudestStretch, but only counts moments where at least one of `others` was captured too - so the stretch
+    // is one that the track lanes actually cover (the main lane keeps frames from earlier plays, before sends existed).
+    double loudestStretchCovered (const std::string& name, double lengthSec, const std::vector<std::string>& others) const
+    {
+        std::lock_guard<std::mutex> lk (m);
+        auto it = lanes.find (name);
+        if (it == lanes.end()) return -1;
+        const auto& fr = it->second.frames;
+        const int64_t N = (int64_t) fr.size(), W = std::max<int64_t> (1, (int64_t) std::llround (lengthSec / kLaneHopSec));
+        if (N < W) return -1;
+        std::vector<char> ok ((size_t) N, 0);
+        for (auto& o : others)
+        {
+            auto jt = lanes.find (o);
+            if (jt == lanes.end()) continue;
+            const auto& g = jt->second.frames;
+            for (int64_t i = 0; i < N && i < (int64_t) g.size(); ++i) if (g[(size_t) i].valid && fr[(size_t) i].valid) ok[(size_t) i] = 1;
+        }
+        double e = 0; int n = 0; double best = -1; int64_t at = 0;
+        for (int64_t i = 0; i < N; ++i)
+        {
+            if (ok[(size_t) i]) { e += fr[(size_t) i].energyK; ++n; }
+            if (i >= W && ok[(size_t) (i - W)]) { e -= fr[(size_t) (i - W)].energyK; --n; }
+            if (i >= W - 1 && n > W / 2 && e / n > best) { best = e / n; at = i - W + 1; }
+        }
+        return best < 0 ? -1 : at * kLaneHopSec;
+    }
+
     // ---- persistence (simple binary, little-endian floats) ----
     std::string serialise() const
     {
