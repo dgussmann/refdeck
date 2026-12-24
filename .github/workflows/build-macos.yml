@@ -4,24 +4,29 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label (macos-15 = Apple Silicon; macos-15-intel cross-builds the same arm64 plug-ins when Apple Silicon runners are busy)"
+        default: macos-15
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DRD_BUILD_TESTS=ON
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DRD_BUILD_TESTS=${{ contains(inputs.runner, 'intel') && 'OFF' || 'ON' }}
 
       - name: Build plugin (VST3, AU) and self-test
         run: cmake --build build --config Release -j 4
 
       - name: Run self-test
+        if: ${{ ! contains(inputs.runner, 'intel') }}
         run: ./build/RefDeckTests
 
       - name: Sign (ad-hoc) and package
