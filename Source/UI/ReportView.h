@@ -3,6 +3,7 @@
 #include "../PluginProcessor.h"
 #include "../Dsp/DocExport.h"
 #include "../Dsp/Compare.h"
+#include "../Dsp/ClaudeBrief.h"
 #include "Theme.h"
 
 // Draws a report Document (headings, paragraphs, bullets, tables) in the dark theme.
@@ -279,11 +280,15 @@ public:
 
     explicit ReportView (RefDeckProcessor& p) : proc (p)
     {
-        for (auto* b : { &createBtn, &pauseBtn, &resetBtn, &pdfBtn, &wordBtn, &revealBtn, &compareBtn }) addAndMakeVisible (b);
+        for (auto* b : { &createBtn, &pauseBtn, &resetBtn, &pdfBtn, &wordBtn, &revealBtn, &compareBtn, &claudeBtn }) addAndMakeVisible (b);
         addChildComponent (chooserPanel);
         chooserPanel.onBack = [this] { showChooser (false); };
         chooserPanel.onCreate = [this] { createComparison(); };
         compareBtn.onClick = [this] { showChooser (! chooserPanel.isVisible()); };
+        claudeBtn.onClick = [this] { copyForClaude(); };
+        claudeBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xffd97757).withAlpha (0.55f));
+        claudeBtn.setTooltip ("Copy the full analysis - the report plus per-track numbers from the Lanes page, a section-by-section timeline "
+                              "and your Live track list - as text to paste into a Claude chat for AI recommendations");
         compareBtn.setTooltip ("Compare reference tracks with each other - one track or a group against another - and write a report on how they differ");
         addAndMakeVisible (scopeBox);
         addAndMakeVisible (viewport);
@@ -392,7 +397,8 @@ public:
         pdfBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (6);
         wordBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (6);
         revealBtn.setBounds (row2.removeFromLeft (130)); row2.removeFromLeft (18);
-        compareBtn.setBounds (row2.removeFromLeft (170));
+        compareBtn.setBounds (row2.removeFromLeft (170)); row2.removeFromLeft (6);
+        claudeBtn.setBounds (row2.removeFromLeft (140));
         viewport.setBounds (r);
         chooserPanel.setBounds (r);
         const int w = r.getWidth() - viewport.getScrollBarThickness();
@@ -483,6 +489,39 @@ private:
         repaint();
     }
 
+    // Everything RefDeck knows about the mix, as Markdown on the clipboard, ready to paste into a Claude chat
+    void copyForClaude()
+    {
+        if (proc.reportEngine.lastReport == nullptr || lastWasComparison) createReport();   // the brief always carries a mix report
+        auto doc = proc.reportEngine.lastReport;
+        if (doc == nullptr || lastWasComparison) return;                                   // createReport() has said why
+        auto& e = proc.reportEngine;
+        int onlyId = -1;
+        if (scopeBox.getSelectedItemIndex() == 1)
+            if (auto t = proc.getTrack (proc.getSelectedIndex())) onlyId = t->id;
+        refdeck::BriefOptions o;
+        o.dateText = juce::Time::getCurrentTime().formatted ("%d %B %Y, %H:%M").toStdString();
+        o.bpm = proc.getHostBpm(); o.timeSigNum = proc.getTimeSigNum(); o.timeSigDen = proc.getTimeSigDen();
+        o.psrTarget = getPsrTarget ? getPsrTarget() : 8.0f;
+        o.mixSeconds = e.mixProfile().seconds;
+        for (auto& r : e.referenceProfiles (onlyId)) o.referenceNames.push_back (r.name);
+        if (auto* arr = proc.phaseEngine.setupStatus().getProperty ("tracks", {}).getArray())
+            for (auto& t : *arr)
+            {
+                refdeck::BriefTrack bt;
+                bt.name = t.getProperty ("name", "").toString().toStdString();
+                bt.group = t.getProperty ("group", "").toString().toStdString();
+                bt.isGroup = (bool) t.getProperty ("isGroup", false);
+                bt.muted = (bool) t.getProperty ("muted", false);
+                if (t.hasProperty ("volumeDb")) { bt.faderDb = (double) t.getProperty ("volumeDb", 0.0); bt.hasFader = true; }
+                if (! bt.name.empty()) o.liveTracks.push_back (bt);
+            }
+        const auto text = refdeck::buildClaudeBrief (*doc, proc.laneStore, o);
+        juce::SystemClipboard::copyTextToClipboard (juce::String::fromUTF8 (text.c_str()));
+        message = "Copied for Claude (" + juce::String ((int) (text.size() / 1024) + 1) + " KB). Paste it into your Claude chat and ask for recommendations.";
+        repaint();
+    }
+
     void showChooser (bool show)
     {
         chooserPanel.setVisible (show);
@@ -563,6 +602,7 @@ private:
     juce::TextButton createBtn { "Create report" }, pauseBtn { "Pause analysis" }, resetBtn { "Reset analysis" };
     juce::TextButton pdfBtn { "Save PDF..." }, wordBtn { "Save Word..." }, revealBtn { "Show in Finder" };
     juce::TextButton compareBtn { "Compare references..." };
+    juce::TextButton claudeBtn { "Copy for Claude" };
     CompareChooser chooserPanel { proc };
     bool lastWasComparison = false;
     juce::ComboBox scopeBox;

@@ -10,6 +10,7 @@
 #include "Dsp/Phasing.h"
 #include "Dsp/Compare.h"
 #include "Dsp/Lanes.h"
+#include "Dsp/ClaudeBrief.h"
 #include "Bus/BusReader.h"
 #include <random>
 #include <cstdio>
@@ -630,6 +631,27 @@ int main()
         check (std::abs (ct.total[0] + ct.total[1] - 1.0f) < 1e-4f && ct.cols[10].valid, "lanes: contribution shares add up to 100%", ct.total[0] + ct.total[1]);
         auto bu = st.breakdown (1, 12, 50, LaneBreakdownMode::Contribution, LaneLevel::Buses);
         check (bu.names.size() == 1 && bu.names[0] == "Group", "lanes: bus level shows the group, not its tracks", (double) bu.names.size());
+        // "Copy for Claude": the brief carries the per-track numbers, the timeline, the Live track list and the report as Markdown
+        {
+            Document rep; rep.title1 ("Mix report"); rep.h1 ("Recommendations"); rep.bullet ("first | point"); rep.bullet ("second");
+            rep.para ("After the list.");
+            auto& t = rep.table ({ "#", "Area" }, { 1, 2 }); t.rows.push_back ({ "1", "Tone" });
+            BriefOptions bo; bo.bpm = 120; bo.referenceNames = { "Ref A", "Ref B" };
+            bo.liveTracks = { { "Kick", "Group", -3.0, true, false, false }, { "Pad", "Group", -11.9, true, true, false } };
+            const auto txt = buildClaudeBrief (rep, st, bo);
+            auto hasT = [&] (const char* x) { return txt.find (x) != std::string::npos; };
+            check (hasT ("## How to read the numbers") && hasT ("References (2): Ref A, Ref B") && hasT ("| Pad |  | Group | -11.9 | muted |"),
+                   "brief: session, guide and Live track list", 0);
+            check (hasT ("## Main output, section by section") && hasT ("| Bars |") && hasT ("## Tracks over the whole song"), "brief: timeline and track tables", 0);
+            const auto kr = txt.find ("| Kick |", txt.find ("## Tracks over the whole song"));
+            const auto line = kr == std::string::npos ? std::string() : txt.substr (kr, txt.find ('\n', kr) - kr);
+            std::printf ("    (%s)\n", line.c_str());
+            check (kr != std::string::npos && line.find ("| 100% |") != std::string::npos, "brief: the kick's share of the peaks is listed", 0);
+            check (hasT ("### Mix report") && hasT ("#### Recommendations") && hasT ("- first | point\n- second\n\nAfter the list.") && hasT ("| # | Area |\n| --- | --- |\n| 1 | Tone |"),
+                   "brief: the report as Markdown", 0);
+            LaneStore none;
+            check (buildClaudeBrief (rep, none, BriefOptions()).find ("No per-track data") != std::string::npos, "brief: says when there's no per-track data", 0);
+        }
         LaneStore e2; e2.add ("Kick", 5, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true });
         check (e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).needsMain && e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).framesUsed == 0,
                "lanes: peaks need the main output", 0);
