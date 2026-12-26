@@ -120,11 +120,11 @@ public:
         }
 
         const int lh = (int) (24 * scale);
-        const int maxRows = juce::jmax (1, list.getHeight() / lh - 1);
+        const int maxRows = juce::jmax (1, (list.getHeight() - (int) (44 * scale)) / lh - 1);
         double rest = 0; int restN = 0;
         for (int i = maxRows; i < (int) rows.size(); ++i) { rest += rows[(size_t) i].share; ++restN; }
         const double topShare = rows.empty() ? 1.0 : juce::jmax (1e-9, rows.front().share);
-        auto drawRow = [&] (const juce::String& name, double share, const juce::String& right, juce::Colour c)
+        auto drawRow = [&] (const juce::String& name, double share, const juce::String& right, juce::Colour c, bool dim = false)
         {
             auto line = list.removeFromTop (lh);
             auto bar = line.reduced (0, 3);
@@ -132,23 +132,26 @@ public:
             g.setColour (c.withAlpha (0.55f));
             g.fillRoundedRectangle (bar.withWidth ((int) (bar.getWidth() * juce::jlimit (0.0, 1.0, share / topShare))).toFloat(), 3.0f);
             auto txt = bar.reduced (6, 0);
-            g.setColour (Theme::text); g.setFont (Theme::font (12.0f * scale));
+            g.setColour (dim ? Theme::textDim : Theme::text); g.setFont (Theme::font (12.0f * scale));
             g.drawText (right, txt, juce::Justification::centredRight);
-            g.drawFittedText (name, txt.withTrimmedRight ((int) (90 * scale)), juce::Justification::centredLeft, 1);
+            g.drawFittedText (name, txt.withTrimmedRight ((int) (130 * scale)), juce::Justification::centredLeft, 1);
         };
         for (int i = 0; i < juce::jmin (maxRows, (int) rows.size()); ++i)
         {
             const auto& row = rows[(size_t) i];
             const auto nm = juce::String::fromUTF8 (row.name.c_str()) + (row.isGroup ? "  (group)" : "");
-            const auto right = juce::String (juce::roundToInt (row.share * 100.0)) + "%"
-                             + (i == 0 ? juce::String() : "   " + juce::String (row.relDb, 1) + " dB");
-            drawRow (nm, row.share, right, i == 0 ? Theme::loop : Theme::streamA);
+            const bool silent = row.levelDb < -120.0;
+            const auto pct = juce::String (juce::roundToInt (row.share * 100.0)) + "%";
+            const auto right = silent ? juce::String ("silent")
+                             : i == 0 ? pct + "   " + juce::String (row.levelDb, 1) + " dB RMS"     // the range's actual level
+                                      : pct + "   " + juce::String (row.relDb, 1) + " dB";          // below the top track
+            drawRow (nm, row.share, right, i == 0 ? Theme::loop : Theme::streamA, silent);
         }
         if (restN > 0) drawRow (juce::String (restN) + " more tracks", rest, juce::String (juce::roundToInt (rest * 100.0)) + "%", Theme::textDim);
 
         g.setColour (Theme::textDim); g.setFont (Theme::font (11.0f * scale));
-        g.drawFittedText ("Share of the energy in this range, track faders included. dB = level against the top track.",
-                          list.removeFromTop ((int) (30 * scale)), juce::Justification::topLeft, 2);
+        g.drawFittedText ("Share of the energy in this range, track faders included. Top row: the range's level on that track; the rest: dB below it. Silent: not playing in this range just now.",
+                          list.removeFromTop ((int) (44 * scale)), juce::Justification::topLeft, 3);
     }
 
 private:
