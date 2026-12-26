@@ -13,6 +13,7 @@
 #include "UI/ReportView.h"
 #include "UI/PhasingView.h"
 #include "UI/LanesView.h"
+#include "UI/SourcesPanel.h"
 
 class RefDeckEditor : public juce::AudioProcessorEditor,
                       public juce::FileDragAndDropTarget,
@@ -74,6 +75,7 @@ private:
     juce::ComboBox corrViewBox, histWindowBox;                      // Correlation page (window also Dynamics / Loudness)
     juce::TextButton corrRangeBtn { "Range" };
     juce::ComboBox topBox;                                          // spectrum Zoom dB top (driven by the Zoom menu)
+    juce::TextButton sourcesBtn { "Sources" };
     juce::TextButton linesBtn { "Lines" }, zoomBtn { "Zoom" }, freezeBtn { "Freeze" }, latchBtn { "Latch" };
     juce::ComboBox dynViewBox, psrTargetBox, loudTargetBox;
     juce::TextButton postFilterBtn { "Filtered" }, autoScaleBtn { "Auto scale" };
@@ -99,6 +101,8 @@ private:
     ReportView reportView { proc };
     PhasingView phasingView { proc };
     LanesView lanesView { proc };
+    SourcesPanel sourcesPanel { proc, analyserView };
+    void setSources (bool on);
     int reportTick = 0;
     juce::TextButton loopBtn { "Loop" };
     CueButtons cueBtns { proc };

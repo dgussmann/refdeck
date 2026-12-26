@@ -230,6 +230,7 @@ public:
     // ---- mix report: the mix is profiled while the host plays; references are profiled in the background ----
     ReportEngine reportEngine;
     PhaseEngine phaseEngine;     // track-against-track phasing from RefDeck Send instances
+    refdeck::SourceStore sourceStore; // Spectrum page Sources overlay: per-send spectra
     refdeck::LaneStore laneStore;  // Lanes page: whole-song loudness timelines of the main output and each send
     juce::StringArray laneSources; // Lanes page: what each lane shows (message thread; saved with the set)
     void clearLanes();

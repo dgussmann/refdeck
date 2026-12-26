@@ -255,6 +255,14 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
     addChildComponent (reportView);
     addChildComponent (phasingView);
     addChildComponent (lanesView);
+    addChildComponent (sourcesPanel);
+    addChildComponent (sourcesBtn);
+    sourcesBtn.setClickingTogglesState (true);
+    sourcesBtn.setColour (juce::TextButton::buttonOnColourId, Theme::loop.withAlpha (0.55f));
+    sourcesBtn.setTooltip ("Sources: which tracks in your Live set fill a frequency range (Sub, Mid bass, ... Air, or Cmd-drag the graph). Needs RefDeck Sends on the tracks");
+    sourcesBtn.onClick = [this] { setSources (sourcesBtn.getToggleState()); saveUiState(); };
+    analyserView.onSourcesRange = [this] (double lo, double hi) { sourcesPanel.setRange (lo, hi, -1); };
+    sourcesPanel.onChange = [this] { saveUiState(); };
     reportView.getPsrTarget = [this] { return kPsrTargets[juce::jmax (0, psrTargetBox.getSelectedItemIndex())]; };
     playbackView.onFilterHold = [this] { filterBar.setHold (true); };
     matchInfo.toFront (false);
@@ -314,6 +322,7 @@ RefDeckEditor::RefDeckEditor (RefDeckProcessor& p) : AudioProcessorEditor (p), p
 RefDeckEditor::~RefDeckEditor()
 {
     stopTimer();
+    proc.phaseEngine.sourcesActive.store (false);   // nobody is looking: stop the per-track spectra
     proc.removeChangeListener (this);
     saveUiState();
     proc.editorClosing();
@@ -433,7 +442,7 @@ void RefDeckEditor::resized()
         showABtn.setBounds (row2.removeFromRight (34)); row2.removeFromRight (8);
         // lay out whichever option boxes this page shows, left to right
         juce::Array<juce::Component*> boxes;
-        for (auto* c : std::initializer_list<juce::Component*> { &corrViewBox, &dynViewBox, &histIBtn, &histSBtn, &histMBtn, &styleBox, &layoutBox, &linesBtn,
+        for (auto* c : std::initializer_list<juce::Component*> { &corrViewBox, &dynViewBox, &histIBtn, &histSBtn, &histMBtn, &styleBox, &layoutBox, &linesBtn, &sourcesBtn,
                                                                  &imgRangeBox, &corrRangeBtn, &holdBox, &envHoldBox, &psrTargetBox, &loudTargetBox,
                                                                  &postFilterBtn, &histWindowBox, &autoScaleBtn, &weightBox, &zoomBtn, &freezeBtn, &latchBtn })
             if (c->isVisible()) boxes.add (c);
@@ -444,6 +453,13 @@ void RefDeckEditor::resized()
         for (auto* c : boxes) c->setBounds (row2.removeFromLeft ((int) (unit * (dynamic_cast<juce::ComboBox*> (c) != nullptr ? 1.25f : 0.8f))).reduced (1, 0));
     }
     r.removeFromTop (4);
+    if (sourcesPanel.isVisible())
+    {
+        auto side = r.removeFromRight (juce::jlimit (260, 380, (int) (r.getWidth() * 0.32f)));
+        r.removeFromRight (6);
+        sourcesPanel.scale = juce::jlimit (0.9f, 1.25f, scale);
+        sourcesPanel.setBounds (side);
+    }
     analyserView.setBounds (r);
 
     // the Playback page takes the graph, options row and waveform strip
@@ -478,6 +494,7 @@ void RefDeckEditor::timerCallback()
         else if (page == Page::Phasing) { if (++reportTick % 15 == 0) phasingView.tick(); }
         else if (page == Page::Lanes) { if (++reportTick % 3 == 0) lanesView.tick(); }
         else if (paused) analyserView.repaint();
+        if (sourcesPanel.isVisible()) sourcesPanel.tick();
         meters.tick();
         waveform.tick();
         cueBtns.repaint();
@@ -628,6 +645,9 @@ void RefDeckEditor::setPage (Page p)
     styleBox.setVisible (freqPage && full);
     layoutBox.setVisible (! loud && ! pb && full);
     linesBtn.setVisible (spec && full);
+    sourcesBtn.setVisible (spec && full);
+    sourcesPanel.setVisible (spec && full && sourcesBtn.getToggleState());
+    analyserView.sourcesOn = spec && sourcesBtn.getToggleState();
     weightBox.setVisible ((spec || p == Page::Stereo || (dyn && ! psrView)) && full);
     rangeBox.setVisible (false);
     imgRangeBox.setVisible (img && full);
@@ -666,6 +686,13 @@ void RefDeckEditor::setPage (Page p)
     }
     analyserView.repaint();
     resized();
+}
+
+void RefDeckEditor::setSources (bool on)
+{
+    proc.phaseEngine.sourcesActive.store (on);
+    if (on) sourcesPanel.refresh();
+    setPage (page);   // shows / hides the panel and relays out the graph
 }
 
 void RefDeckEditor::updateMatchModeLabels()
@@ -825,6 +852,8 @@ void RefDeckEditor::saveUiState()
     u.setProperty ("zoomLo", zoomLoBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("zoomHi", zoomHiBox.getSelectedItemIndex(), nullptr);
     u.setProperty ("corrView", corrViewBox.getSelectedItemIndex(), nullptr);
+    u.setProperty ("sources", sourcesBtn.getToggleState(), nullptr);
+    u.setProperty ("sourcesPreset", sourcesPanel.presetIndex(), nullptr);
     {
         juce::StringArray l; for (int v : pageLayout) l.add (juce::String (v));
         u.setProperty ("layouts", l.joinIntoString (","), nullptr);
@@ -903,6 +932,9 @@ void RefDeckEditor::loadUiState()
     uiSize = juce::jlimit (0, 3, (int) u.getProperty ("uiSize", 1));
     compact = u.getProperty ("compact", false);
     lanesView.setPsrTargetIndex (u.getProperty ("lanesPsrTarget", 3));
+    if ((int) u.getProperty ("sourcesPreset", 0) >= 0) sourcesPanel.choosePreset (u.getProperty ("sourcesPreset", 0));
+    sourcesBtn.setToggleState (u.getProperty ("sources", false), juce::dontSendNotification);
+    proc.phaseEngine.sourcesActive.store (sourcesBtn.getToggleState());
     setPage ((Page) juce::jlimit (0, 9, (int) u.getProperty ("page", 0)));
 }
 

@@ -54,6 +54,10 @@ public:
     // Spectrum page: which lines to draw
     bool showPeak = true, showHold = false, showAvg = true;
     bool zoomLink = false;       // frequency zoom follows the listening filter
+    // Spectrum page Sources overlay: the frequency range being examined (Cmd-drag on the graph to pick one)
+    bool sourcesOn = false;
+    double srcLoHz = 20.0, srcHiHz = 60.0;
+    std::function<void (double, double)> onSourcesRange;
     // Dynamics page
     bool dynBands = false;       // false = PSR view, true = peak-to-average per band
     bool postFilter = false;     // PSR of just the filtered band
@@ -132,6 +136,7 @@ public:
                             r.reduced (8, 4).removeFromTop (18), juce::Justification::topLeft);
             }
             paintFilter (g, r);
+            if (page == Page::Spectrum && sourcesOn) paintSourcesRange (g, r);
             if (page == Page::Correlation) paintCorrMeters (g, r, areas[i].streams);
         }
         paintCrosshair (g, areas);
@@ -183,6 +188,12 @@ public:
             return;
         }
         if (! e.mods.isLeftButtonDown()) return;
+        // Sources overlay: Cmd-drag picks the frequency range to examine
+        if (page == Page::Spectrum && sourcesOn && e.mods.isCommandDown())
+        {
+            srcDrag = true; srcAnchorHz = juce::jlimit (20.0, 20000.0, freqAt (e.position, r));
+            return;
+        }
         // grab an edge of the band and drag it
         if ((edgeDrag = filterEdgeAt (e.position)) != 0) { dragging = true; return; }
         // Shift-click below / inside / above the band: hear below it, the band, or above it
@@ -204,6 +215,18 @@ public:
     void mouseDrag (const juce::MouseEvent& e) override
     {
         hover = e.position;
+        if (srcDrag)
+        {
+            auto ar = areaAt ({ juce::jlimit (0.0f, (float) getWidth() - 1, e.position.x), (float) getHeight() * 0.5f });
+            if (ar.isEmpty()) ar = graphAreas().front().area;
+            const double f = juce::jlimit (20.0, 20000.0, freqAt (e.position, ar));
+            double lo = juce::jmin (f, srcAnchorHz), hi = juce::jmax (f, srcAnchorHz);
+            if (hi < lo * 1.12) hi = juce::jmin (20000.0, lo * 1.12);   // at least ~1/6 octave
+            srcLoHz = lo; srcHiHz = hi;
+            if (onSourcesRange) onSourcesRange (lo, hi);
+            repaint();
+            return;
+        }
         if (! dragging) return;
         auto r = areaAt ({ juce::jlimit (0.0f, (float) getWidth() - 1, e.position.x), (float) getHeight() * 0.5f });
         if (r.isEmpty()) r = graphAreas().front().area;
@@ -224,6 +247,7 @@ public:
 
     void mouseUp (const juce::MouseEvent&) override
     {
+        if (srcDrag) { srcDrag = false; return; }
         if (dragging && ! filterLatch && edgeDrag == 0) setParamPlain (proc.apvts, ParamIDs::filterOn, 0.0f);
         dragging = false;
         edgeDrag = 0;
@@ -269,6 +293,25 @@ private:
     bool isMonitored (int s) const { return (s == 1) == proc.isMonitoringB(); }
 
     int edgeDrag = 0;   // 1 = low edge, 2 = high edge of the listening filter
+    bool srcDrag = false;
+    double srcAnchorHz = 0;
+
+    void paintSourcesRange (juce::Graphics& g, juce::Rectangle<float> r)
+    {
+        const double lo = juce::jmax (srcLoHz, axisLo()), hi = juce::jmin (srcHiHz, axisHi());
+        if (hi <= lo) return;
+        const float x0 = xForFreq (lo, r), x1 = xForFreq (hi, r);
+        const auto c = Theme::loop;
+        g.setColour (c.withAlpha (0.10f));
+        g.fillRect (juce::Rectangle<float>::leftTopRightBottom (x0, r.getY(), x1, r.getBottom()));
+        g.setColour (c.withAlpha (0.75f));
+        const float dash[] = { 4.0f, 3.0f };
+        g.drawDashedLine ({ x0, r.getY(), x0, r.getBottom() }, dash, 2, 1.2f);
+        g.drawDashedLine ({ x1, r.getY(), x1, r.getBottom() }, dash, 2, 1.2f);
+        g.setFont (Theme::font (11.5f, true));
+        auto box = juce::Rectangle<float> (0.5f * (x0 + x1) - 80, r.getY() + 4, 160, 16).constrainedWithin (r);
+        g.drawText ("Sources: " + Theme::formatHz (srcLoHz) + " - " + Theme::formatHz (srcHiHz), box, juce::Justification::centred);
+    }
 
     // which edge of the (switched-on) listening filter is under the mouse: 0 none, 1 low, 2 high
     int filterEdgeAt (juce::Point<float> p) const

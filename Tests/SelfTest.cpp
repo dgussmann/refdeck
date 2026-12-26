@@ -10,6 +10,7 @@
 #include "Dsp/Phasing.h"
 #include "Dsp/Compare.h"
 #include "Dsp/Lanes.h"
+#include "Dsp/Sources.h"
 #include "Dsp/ClaudeBrief.h"
 #include "Dsp/GuideReport.h"
 #include "Bus/BusReader.h"
@@ -752,6 +753,53 @@ int main()
             for (int i = 0; i < 600; ++i) sx.add ("Main", i, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true }, 0, true);
             sx.add ("Main", 12000, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true }, 0, true);
             check (sx.extentSec() > 1000.0 && std::abs (sx.contentExtentSec() - 600 * kLaneHopSec) < 0.5, "lanes: whole-song view ignores stray frames", sx.contentExtentSec());
+        }
+        {   // Sources: which track fills a frequency range
+            const double fs = 48000;
+            SourceStore st;
+            SourceSpectrumBuilder bs, bh, bg;
+            bs.prepare (fs); bh.prepare (fs); bg.prepare (fs);
+            std::mt19937 rng (7); std::normal_distribution<float> nd (0.0f, 1.0f);
+            const int n = (int) fs * 3;
+            std::vector<float> sub ((size_t) n), hat ((size_t) n), grp ((size_t) n);
+            float hp = 0, prev = 0;
+            for (int i = 0; i < n; ++i)
+            {
+                sub[(size_t) i] = 0.5f * (float) std::sin (2.0 * M_PI * 43.65 * i / fs);   // F1 sub
+                const float w = 0.2f * nd (rng); hp = 0.9f * (hp + w - prev); prev = w;        // bright noise
+                hat[(size_t) i] = hp;
+                grp[(size_t) i] = sub[(size_t) i] + hat[(size_t) i];
+            }
+            auto feed = [&] (SourceSpectrumBuilder& b, const std::vector<float>& x, const char* name, double gainDb)
+            {
+                const double g2 = std::pow (10.0, gainDb / 10.0);
+                b.push (x.data(), (int) x.size(), [&] (std::vector<double>& p) { for (auto& v : p) v *= g2; st.add (name, p, b.binHz(), b.frameSeconds(), 0); });
+            };
+            feed (bs, sub, "Sub", 0); feed (bh, hat, "Hats", 0); feed (bg, grp, "Drums", 0);
+            st.setMeta ("Sub", false, "Drums", false); st.setMeta ("Hats", false, "Drums", false); st.setMeta ("Drums", true, "", false);
+            auto rs = st.contributions (20, 60, false, false);
+            check (rs.size() == 2 && rs[0].name == "Sub" && rs[0].share > 0.95, "sources: the sub owns 20-60 Hz", rs.empty() ? 0 : rs[0].share);
+            auto rh = st.contributions (5000, 10000, false, false);
+            check (! rh.empty() && rh[0].name == "Hats" && rh[0].share > 0.95, "sources: the hats own 5-10 kHz", rh.empty() ? 0 : rh[0].share);
+            auto rr = st.contributions (5000, 10000, true, false);
+            check (! rr.empty() && rr[0].name == "Hats", "sources: recent window agrees", rr.empty() ? 0 : rr[0].share);
+            auto rg = st.contributions (20, 60, false, true);
+            check (rg.size() == 1 && rg[0].name == "Drums" && rg[0].isGroup, "sources: group level shows the group, not its tracks", (double) rg.size());
+            // a sine at 0 dBFS peak reads about -3 dB (mean square 0.5)... here 0.5 peak: about -9 dB
+            check (std::abs (rs[0].levelDb - (-9.0)) < 1.5, "sources: level is in dB of mean square", rs[0].levelDb);
+            st.setMeta ("Hats", false, "Drums", true);
+            auto rm = st.contributions (5000, 10000, false, false);
+            check (rm.empty() || rm[0].name != "Hats", "sources: muted tracks are left out", (double) rm.size());
+            // faders count: hats 20 dB down drop well under the sub in a wide range
+            SourceStore st2; SourceSpectrumBuilder b1, b2; b1.prepare (fs); b2.prepare (fs);
+            auto feed2 = [&] (SourceSpectrumBuilder& b, const std::vector<float>& x, const char* name, double gainDb)
+            {
+                const double g2 = std::pow (10.0, gainDb / 10.0);
+                b.push (x.data(), (int) x.size(), [&] (std::vector<double>& p) { for (auto& v : p) v *= g2; st2.add (name, p, b.binHz(), b.frameSeconds(), 0); });
+            };
+            feed2 (b1, hat, "Hats", 0); feed2 (b2, hat, "Hats quiet", -20);
+            auto rf = st2.contributions (2000, 20000, false, false);
+            check (rf.size() == 2 && std::abs (rf[1].relDb + 20.0) < 0.5, "sources: fader level shows as dB below the top track", rf.size() == 2 ? rf[1].relDb : 0);
         }
         LaneStore e2; e2.add ("Kick", 5, LaneFrame { 0.5f, 0.1f, 0.1f, {}, true });
         check (e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).needsMain && e2.breakdown (0, 2, 4, LaneBreakdownMode::Peaks, LaneLevel::Tracks).framesUsed == 0,

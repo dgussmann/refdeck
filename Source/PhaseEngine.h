@@ -7,6 +7,7 @@
 #include "Bus/BusReader.h"
 #include "Dsp/Phasing.h"
 #include "Dsp/Lanes.h"
+#include "Dsp/Sources.h"
 #include <set>
 
 class PhaseEngine : public juce::Thread
@@ -25,6 +26,10 @@ public:
     refdeck::LaneStore* lanes = nullptr;
     std::function<void (refdeck::LaneStore&)> drainMainLanes;
     std::atomic<bool> lanesPaused { false };
+
+    // ---- Spectrum page "Sources" overlay: per-send power spectra (only measured while the overlay is open) ----
+    refdeck::SourceStore* sources = nullptr;
+    std::atomic<bool> sourcesActive { false };
 
     // Clears the phasing measurements and the findings at once (the page and the mix report stop showing them right away);
     // the analysis thread empties its accumulators on its next pass.
@@ -90,6 +95,9 @@ public:
         std::vector<refdeck::LaneFrameBuilder> laneBuild ((size_t) refdeck::bus::kSlots);
         std::vector<uint64_t> laneOwner ((size_t) refdeck::bus::kSlots, 0);
         std::vector<int64_t> laneDone ((size_t) refdeck::bus::kSlots, INT64_MIN);
+        std::vector<refdeck::SourceSpectrumBuilder> srcBuild ((size_t) refdeck::bus::kSlots);
+        std::vector<uint64_t> srcOwner ((size_t) refdeck::bus::kSlots, 0);
+        std::vector<int64_t> srcDone ((size_t) refdeck::bus::kSlots, INT64_MIN);
 
         while (! threadShouldExit())
         {
@@ -103,6 +111,8 @@ public:
                 if (drainMainLanes) drainMainLanes (*lanes);
                 if (! lanesPaused.load()) feedLanes (reader, laneBuild, laneOwner, laneDone, fader);
             }
+            if (sources != nullptr && sourcesActive.load()) feedSources (reader, srcBuild, srcOwner, srcDone, fader);
+            else std::fill (srcOwner.begin(), srcOwner.end(), 0);   // start clean when the overlay opens again
             if (! paused.load())
             {
                 reader.frames (analyser.frameSize(), analyser.hop(), [&] (int64_t songPos, const std::vector<int>& idx, const std::vector<const float*>& ptr)
@@ -148,6 +158,18 @@ public:
                         const auto base = isPreName (t.name) ? t.name.substr (0, t.name.size() - 6) : t.name;
                         auto it = parentOf.find (base);
                         if (it != parentOf.end()) lanes->setMeta (names[(size_t) i], groups.count (base) != 0, it->second);
+                    }
+                }
+                if (sources != nullptr && ! parentOf.empty())
+                {
+                    const auto names = laneNames (reader);
+                    for (int i = 0; i < refdeck::bus::kSlots; ++i)
+                    {
+                        const auto& t = reader.track (i);
+                        if (t.owner == 0 || names[(size_t) i].empty()) continue;
+                        const auto base = isPreName (t.name) ? t.name.substr (0, t.name.size() - 6) : t.name;
+                        auto it = parentOf.find (base);
+                        if (it != parentOf.end()) sources->setMeta (names[(size_t) i], groups.count (base) != 0, it->second, muted.count (base) != 0);
                     }
                 }
                 std::vector<SendInfo> list;
@@ -240,6 +262,37 @@ private:
                     fr.energyK *= g2; fr.energy *= g2; for (auto& v : fr.band) v *= g2;
                 }
                 lanes->add (name, idx, fr, colour, false, now);
+            });
+            done[(size_t) i] = end;
+        }
+    }
+
+    void feedSources (const refdeck::bus::Reader& reader, std::vector<refdeck::SourceSpectrumBuilder>& build,
+                      std::vector<uint64_t>& owner, std::vector<int64_t>& done, const std::map<std::string, double>& fader)
+    {
+        const auto names = laneNames (reader);
+        const auto now = refdeck::bus::nowMs();
+        for (int i = 0; i < refdeck::bus::kSlots; ++i)
+        {
+            const auto& t = reader.track (i);
+            auto& b = build[(size_t) i];
+            if (t.owner == 0 || t.sampleRate <= 0) { owner[(size_t) i] = 0; continue; }
+            if (owner[(size_t) i] != t.owner || std::abs (b.sampleRate() - t.sampleRate) > 0.5)
+            {
+                b.prepare (t.sampleRate); owner[(size_t) i] = t.owner; done[(size_t) i] = INT64_MIN;
+            }
+            if (t.base < 0 || t.data.empty()) continue;
+            const int64_t end = t.base + (int64_t) t.data.size();
+            int64_t start = done[(size_t) i];
+            if (start < t.base || start > end) { start = t.base; b.clear(); }   // first time, a gap, or the song jumped
+            if (start >= end) continue;
+            const auto f = fader.find (isPreName (t.name) ? t.name.substr (0, t.name.size() - 6) : t.name);
+            const double g2 = f != fader.end() ? std::pow (10.0, f->second / 10.0) : 1.0;
+            const auto& name = names[(size_t) i];
+            b.push (t.data.data() + (start - t.base), (int) (end - start), [&] (std::vector<double>& p)
+            {
+                if (g2 != 1.0) for (auto& v : p) v *= g2;
+                sources->add (name, p, b.binHz(), b.frameSeconds(), now);
             });
             done[(size_t) i] = end;
         }

@@ -53,6 +53,7 @@ RefDeckProcessor::RefDeckProcessor()
     phaseEngine.getTimeSigNum = [this] { return getTimeSigNum(); };
     phaseEngine.getTimeSigDen = [this] { return getTimeSigDen(); };
     phaseEngine.lanes = &laneStore;
+    phaseEngine.sources = &sourceStore;
     phaseEngine.drainMainLanes = [this] (refdeck::LaneStore& st) { drainMainLanes (st); };
     phaseEngine.startThread (juce::Thread::Priority::low);
     applyUserDefaults();  // your saved defaults; a recalled session overrides them in setStateInformation
