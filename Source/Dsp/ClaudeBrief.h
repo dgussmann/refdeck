@@ -101,7 +101,7 @@ inline std::string buildClaudeBrief (const Document& report, const LaneStore& la
          "- PSR (peak-to-short-term loudness ratio, dB): how far the peaks stick out above the loudness around them. Lower = denser and more limited. "
          "'PSR in the drops' uses only the loud sections; the whole-song figure is pulled up by quiet intros and breakdowns.\n"
          "- PLR (dB): true peak minus integrated loudness. Crest factor (dB): peak minus RMS.\n"
-         "- Hit crest (dB): median peak-to-RMS of a track's hits. Unprocessed drums read about 12-18 dB; a hard-clipped drum about 4-9 dB.\n"
+         "- Hit crest (dB): median peak-to-RMS of a track's hits. Short unprocessed drums read about 12-18 dB; a clipped, limited or saturated drum about 4-9 dB, and so does a long sub-heavy kick even unprocessed.\n"
          "- Share of loudness / of the body / of the peaks: each track's part of the main output's loudness, of the energy between the hits, "
          "and of the hits that reach the top of the main output (RefDeck Send on each track, measured in RefDeck).\n"
          "- Loudness range (LU): spread between quiet and loud sections.\n\n";

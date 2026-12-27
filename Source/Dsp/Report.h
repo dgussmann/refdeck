@@ -272,7 +272,7 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
         {
             std::string s; for (size_t i = 0; i < v.size() && i < 4; ++i) s += (i ? ", " : "") + v[i].first + " " + f (v[i].second) + " dB"; return s;
         };
-        std::vector<std::pair<std::string, float>> others;   // peak owners that aren't drums already clipped hard
+        std::vector<std::pair<std::string, float>> others;   // peak owners that aren't drums whose hits are already dense
         for (auto& o : opt.peakOwners)
         {
             bool isHard = false; for (auto& h : hard) if (h.first == o.first) isHard = true;
@@ -284,24 +284,25 @@ inline Document buildReport (const AudioProfile& mix, const std::vector<NamedPro
         };
         const std::string stop = " Stop when the PSR in the drops reaches about " + f (DPSR.mean) + " dB.";
         if (! hard.empty() && soft.empty())
-            return "Your kick and snare tracks are already clipped hard (crest factor of their hits: " + list (hard) + "; unprocessed drums read about 12-18 dB), "
-                   "so more clipping there would only add distortion. The hits stick out because the body sags between them: raise what plays between the hits instead - "
+            return "Your kick and snare hits are already dense (crest factor of their hits: " + list (hard) + "; a short, punchy drum usually reads 12-18 dB). "
+                   "That comes from clipping, limiting or saturation on those tracks, or from the samples themselves: long, sub-heavy kicks read low even unprocessed. "
+                   "Either way more clipping there would only add distortion. The hits stick out because the body sags between them: raise what plays between the hits instead - "
                    "ease sidechain ducking on the bass and mids (a lower ratio, less depth, a release of about 60-100 ms), add sustain and saturation on the mid bass, "
                    "or a sustained layer or louder atmos in the drops (the Lanes page's Body lane shows what fills the gaps)."
                    + (others.empty() ? std::string() : " Other tracks also reach the top of your master: " + owners (others) + " (Lanes page, Peaks lane) - 1-2 dB of clipping on those is fine.")
                    + " If peaks still need trimming, use a clipper of about 1-2 dB on the master before the limiter." + stop;
         if (! soft.empty())
             return "Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on " + list (soft) + " (crest factor of their hits; "
-                   + (hard.empty() ? std::string() : list (hard) + " are already clipped hard, leave those; ") + "a clipped drum reads about 6-9 dB), at most 1 dB on the drum bus, "
+                   + (hard.empty() ? std::string() : list (hard) + " are already dense, leave those; ") + "a clipped or saturated drum reads about 6-9 dB), at most 1 dB on the drum bus, "
                    "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits." + stop;
         if (! opt.peakOwners.empty())
             return "Trim the peaks where they come from. The hits that reach the top of your master belong mostly to " + owners (opt.peakOwners) + " (Lanes page, Peaks lane); "
                    "your kick and snare tracks hardly reach it, so clipping them would change nothing. Take 1-2 dB off the peaks of those tracks (a clipper on each, "
-                   "unless one is already clipped hard), add a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain "
+                   "unless one is already dense), add a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain "
                    "reduction on the loudest hits." + stop;
         return "Trim the peaks in small amounts at several places rather than all at the limiter: about 1-2 dB of clipping on the kick and snare tracks, at most 1 dB on the drum bus, "
                "a clipper of about 2 dB on the master before the limiter, then limiter drive until it shows 3-5 dB of gain reduction on the loudest hits." + stop
-               + " (With RefDeck Send on the drum tracks, RefDeck checks first whether they're already clipped.)";
+               + " (With RefDeck Send on the drum tracks, RefDeck checks first whether their hits are already dense.)";
     };
 
     // ---- loudness ----

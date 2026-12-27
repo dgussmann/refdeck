@@ -391,7 +391,7 @@ int main()
                 std::string dynF, dynA, loudA;
                 for (auto& b : doc.blocks) if (b.type == DocBlock::Table && b.header.size() == 5 && b.header[2] == "Area")
                     for (auto& r : b.rows) { if (r[2] == "Dynamics" && has (r[3], "less dense")) { dynF = r[3]; dynA = r[4]; } if (r[2] == "Loudness") loudA = r[4]; }
-                check (has (dynA, "already clipped hard") && ! has (dynA, "clipping on the kick and snare") && has (dynA, "13 saw square 11%") && ! has (loudA, "clipping on the kick and snare"),
+                check (has (dynA, "already dense") && ! has (dynA, "clipping on the kick and snare") && has (dynA, "13 saw square 11%") && ! has (loudA, "clipping on the kick and snare"),
                        "report: density advice never tells hard-clipped drums to clip again", 0);
             }
             // 2d) dense in the drops, open intro and breakdown: no "less dense" finding, contrast is named instead
