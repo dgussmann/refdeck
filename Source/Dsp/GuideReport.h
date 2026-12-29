@@ -77,7 +77,7 @@ inline Document buildGuideReport (const AudioProfile& mix, const std::vector<Nam
             if (i.isMain) mainName = i.name;
             else if (i.name.find (" [pre]") != std::string::npos) ++nPre;
             else if (i.isGroup) ++nGroups;
-            else tracks.push_back (i);
+            else if (! i.muted) tracks.push_back (i);   // a muted track never reaches the main output
         }
         loudLen = std::min (30.0, std::max (2.0, lanes->extentSec() - 1.0));   // a short capture: its whole length
         std::vector<std::string> names; for (auto& i : tracks) names.push_back (i.name);

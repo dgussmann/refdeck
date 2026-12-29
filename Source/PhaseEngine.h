@@ -139,15 +139,18 @@ public:
                 juce::var st;
                 if (statusFile().existsAsFile()) st = juce::JSON::parse (statusFile());
                 fader.clear(); muted.clear(); groups.clear(); parentOf.clear(); volumesKnown = false;
+                std::map<std::string, std::pair<int, int>> muteCount;   // name -> (muted, all): Live allows two tracks with one name
                 if (auto* arr = st.getProperty ("tracks", {}).getArray())
                     for (auto& t : *arr)
                     {
                         const auto name = t.getProperty ("name", "").toString().toStdString();
                         if (t.hasProperty ("volumeDb")) { fader[name] = (double) t.getProperty ("volumeDb", 0.0); volumesKnown = true; }
-                        if ((bool) t.getProperty ("muted", false)) muted.insert (name);
+                        auto& mc = muteCount[name]; ++mc.second;
+                        if ((bool) t.getProperty ("muted", false)) ++mc.first;
                         if ((bool) t.getProperty ("isGroup", false)) groups.insert (name);
                         parentOf[name] = t.getProperty ("group", "").toString().toStdString();
                     }
+                for (auto& [n, mc] : muteCount) if (mc.first > 0 && mc.first == mc.second) muted.insert (n);   // muted only if every track of that name is
                 if (lanes != nullptr && ! parentOf.empty())
                 {
                     const auto names = laneNames (reader);
@@ -157,7 +160,7 @@ public:
                         if (t.owner == 0 || names[(size_t) i].empty()) continue;
                         const auto base = isPreName (t.name) ? t.name.substr (0, t.name.size() - 6) : t.name;
                         auto it = parentOf.find (base);
-                        if (it != parentOf.end()) lanes->setMeta (names[(size_t) i], groups.count (base) != 0, it->second);
+                        if (it != parentOf.end()) lanes->setMeta (names[(size_t) i], groups.count (base) != 0, it->second, muted.count (base) != 0);
                     }
                 }
                 if (sources != nullptr && ! parentOf.empty())

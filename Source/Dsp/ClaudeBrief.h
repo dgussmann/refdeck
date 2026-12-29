@@ -155,10 +155,18 @@ inline std::string buildClaudeBrief (const Document& report, const LaneStore& la
     }
 
     std::vector<LaneStore::Info> tracks;
+    int mutedLeftOut = 0;
     for (auto& i : info)
-        if (! i.isMain && ! i.isRef && i.capturedSec > 1.0 && i.name.find (" [pre]") == std::string::npos) tracks.push_back (i);
+        if (! i.isMain && ! i.isRef && i.capturedSec > 1.0 && i.name.find (" [pre]") == std::string::npos)
+        {
+            if (i.muted) { ++mutedLeftOut; continue; }            // muted in Live: it never reaches the main output
+            tracks.push_back (i);
+        }
     if (! tracks.empty() && extent > 5.0)
     {
+        if (mutedLeftOut > 0)
+            s += "_" + std::to_string (mutedLeftOut) + " muted track" + (mutedLeftOut == 1 ? " is" : "s are") + " left out of the tables below: "
+                 "a muted track never reaches the main output, even though its RefDeck Send still measures it._\n\n";
         auto shares = [&] (double t0, double t1, LaneBreakdownMode m)
         {
             std::map<std::string, float> v;

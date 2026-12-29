@@ -707,6 +707,18 @@ int main()
             check (kr != std::string::npos && line.find ("| 100% |") != std::string::npos, "brief: the kick's share of the peaks is listed", 0);
             check (hasT ("### Mix report") && hasT ("#### Recommendations") && hasT ("- first | point\n- second\n\nAfter the list.") && hasT ("| # | Area |\n| --- | --- |\n| 1 | Tone |"),
                    "brief: the report as Markdown", 0);
+            // a muted track: its Send still measures it, but it never reaches the main output - no share, not in the tables
+            {
+                LaneStore mu;
+                check (mu.deserialise (st.serialise()), "lanes: copy for the muted test", 0);
+                mu.setMeta ("Group", true, ""); mu.setMeta ("Kick", false, "Group"); mu.setMeta ("Pad", false, "Group", true);
+                auto mc = mu.breakdown (1, 12, 50, LaneBreakdownMode::Contribution, LaneLevel::Tracks);
+                check (mc.names.size() == 1 && mc.names[0] == "Kick" && mc.total[0] > 0.99f, "lanes: a muted track gets no share", (double) mc.names.size());
+                const auto mt = buildClaudeBrief (rep, mu, bo);
+                const auto tw = mt.find ("## Tracks over the whole song");
+                check (tw != std::string::npos && mt.find ("| Pad |", tw) == std::string::npos && mt.find ("1 muted track is left out") != std::string::npos,
+                       "brief: muted tracks are left out of the track tables", 0);
+            }
             LaneStore none;
             check (buildClaudeBrief (rep, none, BriefOptions()).find ("No per-track data") != std::string::npos, "brief: says when there's no per-track data", 0);
         }

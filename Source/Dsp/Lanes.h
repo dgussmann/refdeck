@@ -197,6 +197,7 @@ struct Lane
     bool isMain = false;
     bool isGroup = false;        // a Live group track (carries its tracks' sum)
     bool isRef = false;          // a reference file: its own timeline, not saved (recomputed from the file)
+    bool muted = false;          // muted in Live: its Send still measures it (it sits before the mute), but it never reaches the main output
     std::string parent;          // the group a track sits in ("" = top level)
     int64_t lastUpdateMs = 0;
     std::vector<LaneFrame> frames;      // index = song position / 100 ms
@@ -221,12 +222,12 @@ public:
         ++generation;
     }
 
-    void setMeta (const std::string& name, bool isGroup, const std::string& parent)
+    void setMeta (const std::string& name, bool isGroup, const std::string& parent, bool muted = false)
     {
         std::lock_guard<std::mutex> lk (m);
         auto it = lanes.find (name);
-        if (it == lanes.end() || (it->second.isGroup == isGroup && it->second.parent == parent)) return;
-        it->second.isGroup = isGroup; it->second.parent = parent; ++generation;
+        if (it == lanes.end() || (it->second.isGroup == isGroup && it->second.parent == parent && it->second.muted == muted)) return;
+        it->second.isGroup = isGroup; it->second.parent = parent; it->second.muted = muted; ++generation;
     }
 
     // a reference file's frames, replacing any earlier ones for that name
@@ -248,7 +249,7 @@ public:
     void remove (const std::string& name) { std::lock_guard<std::mutex> lk (m); lanes.erase (name); ++generation; }
     uint64_t gen() const { std::lock_guard<std::mutex> lk (m); return generation; }
 
-    struct Info { std::string name; uint32_t colour = 0; bool isMain = false; int64_t lastUpdateMs = 0; double capturedSec = 0; bool isGroup = false, isRef = false; std::string parent; };
+    struct Info { std::string name; uint32_t colour = 0; bool isMain = false; int64_t lastUpdateMs = 0; double capturedSec = 0; bool isGroup = false, isRef = false; std::string parent; bool muted = false; };
     std::vector<Info> list() const
     {
         std::lock_guard<std::mutex> lk (m);
@@ -256,7 +257,7 @@ public:
         for (auto& [k, l] : lanes)
         {
             int n = 0; for (auto& f : l.frames) n += f.valid ? 1 : 0;
-            v.push_back ({ l.name, l.colour, l.isMain, l.lastUpdateMs, n * kLaneHopSec, l.isGroup, l.isRef, l.parent });
+            v.push_back ({ l.name, l.colour, l.isMain, l.lastUpdateMs, n * kLaneHopSec, l.isGroup, l.isRef, l.parent, l.muted });
         }
         return v;
     }
@@ -440,6 +441,7 @@ public:
         {
             if (l.isRef) continue;
             if (l.isMain) { mainLane = &l; continue; }
+            if (l.muted) continue;                       // never reaches the main output: owns none of its loudness, body or peaks
             const bool use = level == LaneLevel::Tracks ? ! l.isGroup : (l.isGroup || l.parent.empty());
             if (use) part.push_back (&l);
         }

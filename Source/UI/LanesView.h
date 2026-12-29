@@ -432,7 +432,9 @@ private:
     juce::String menuLabel (const juce::String& n) const
     {
         const auto d = displayName (n);
-        return menuGroups.count (baseTrackName (n)) != 0 ? d + "  (group)" : d;
+        const auto label = menuGroups.count (baseTrackName (n)) != 0 ? d + "  (group)" : d;
+        for (auto& i : proc.laneStore.list()) if (i.muted && juce::String::fromUTF8 (i.name.c_str()) == n) return label + "  (muted)";
+        return label;
     }
 
     juce::String nextUnusedSource() const

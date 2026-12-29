@@ -468,7 +468,7 @@ private:
                 for (auto& x : v) if (x.second >= 0.05f && x.first.find (" [pre]") == std::string::npos) o.peakOwners.push_back (x);
             }
             for (auto& i : proc.laneStore.list())                                            // are the drums already clipped?
-                if (! i.isMain && ! i.isRef && ! i.isGroup && refdeck::isKickOrSnareName (i.name) && i.name.find (" [pre]") == std::string::npos)
+                if (! i.isMain && ! i.isRef && ! i.isGroup && ! i.muted && refdeck::isKickOrSnareName (i.name) && i.name.find (" [pre]") == std::string::npos)
                 {
                     if (known && share[i.name] < 0.03f) continue;                            // never reaches the top: nothing to gain
                     if (const float c = proc.laneStore.hitCrest (i.name); c > 0) o.drumHitCrest.push_back ({ i.name, c });
