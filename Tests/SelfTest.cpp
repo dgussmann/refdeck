@@ -600,6 +600,37 @@ int main()
             check (gotFrames && aligned, "send bus: tracks line up by song position", 0);
             shm_unlink (refdeck::bus::kShmName);
         }
+        {
+            // one broken send (its song position jumps every block, or lags far behind) must not stop the others being measured
+            using namespace refdeck::bus;
+            Mapping map;
+            int frames2 = 0; bool only2 = true;
+            if (map.get() != nullptr)
+            {
+                Writer a (map.get()), b (map.get()), c (map.get()), d (map.get());
+                a.setName ("Kick", 0); b.setName ("Bass", 0); c.setName ("Jumpy", 0); d.setName ("Laggy", 0);
+                a.claim(); b.claim(); c.claim(); d.claim();
+                Reader rd (map.get()); rd.poll();
+                std::vector<float> blk (512, 0.1f);
+                int64_t lagPos = 0;
+                for (int64_t pos = 0; pos < 48000 * 4; pos += 512)
+                {
+                    a.heartbeat (48000); a.write (blk.data(), blk.data(), 512, pos + 480000);
+                    b.heartbeat (48000); b.write (blk.data(), blk.data(), 512, pos + 480000);
+                    c.heartbeat (48000); c.write (blk.data(), blk.data(), 512, (pos / 512) * 100000);   // a new position every block
+                    // a send that keeps sending but sits 3 s behind the others
+                    d.heartbeat (48000); d.write (blk.data(), blk.data(), 512, lagPos + 480000 - 48000 * 3); lagPos += 512;
+                    if ((pos / 512) % 8 == 0)
+                    {
+                        rd.poll();
+                        rd.frames (4096, 2048, [&] (int64_t, const std::vector<int>& idx, const std::vector<const float*>&)
+                        { ++frames2; if (idx.size() != 2) only2 = false; });
+                    }
+                }
+            }
+            check (frames2 > 50 && only2, "send bus: a send with broken song positions is left out, the rest are still measured", frames2);
+            shm_unlink (refdeck::bus::kShmName);
+        }
         const auto pdf = documentToPdf (doc2);
         check (pdf.rfind ("%PDF-1.4", 0) == 0 && pdf.find ("%%EOF") != std::string::npos, "pdf: header and trailer", (double) pdf.size());
         const auto parts = documentToDocxParts (doc2);

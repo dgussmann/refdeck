@@ -40,6 +40,8 @@ public:
         resetRequested.store (true); notify();
     }
     double analysedSeconds() const { return measuredSeconds.load(); }
+    int sendsLive() const { return liveSends.load(); }   // sends with fresh audio
+    int sendsInStep() const { return usedSends.load(); } // how many of them the last analysis blocks could line up
 
     std::shared_ptr<refdeck::Document> document() { const juce::ScopedLock sl (lock); return doc; }
     std::vector<refdeck::ReportFinding> findings() { const juce::ScopedLock sl (lock); return found; }
@@ -130,6 +132,7 @@ public:
                     }
                     if (tracks.size() >= 2) analyser.addFrame ((double) songPos / sr, tracks, blocks);
                 });
+                liveSends.store (reader.liveCount()); usedSends.store (reader.usedCount());
             }
 
             const auto now = juce::Time::currentTimeMillis();
@@ -308,4 +311,5 @@ private:
     juce::var status;
     std::atomic<bool> resetRequested { false }, busOk { false };
     std::atomic<double> measuredSeconds { 0.0 };
+    std::atomic<int> liveSends { 0 }, usedSends { 0 };
 };

@@ -53,7 +53,9 @@ public:
         line1 = ! e.busAvailable() ? "The send bus isn't available on this computer."
               : sends.empty() ? "No RefDeck Sends connected yet."
               : measured + (e.paused.load() ? " (paused)" : "") + ". " + juce::String (sends.size()) + (sends.size() == 1 ? " send connected" : " sends connected")
-                + " (" + juce::String (playing) + " sending): " + names.joinIntoString (", ");
+                + " (" + juce::String (playing) + " sending"
+                + (e.sendsLive() >= 2 && e.sendsInStep() < e.sendsLive() ? ", " + juce::String (e.sendsInStep()) + " in step with the song position" : juce::String())
+                + "): " + names.joinIntoString (", ");
         const auto st = e.setupStatus();
         if (e.setupScriptAlive())
             line2 = "Live setup script: connected." + (st.getProperty ("message", "").toString().isNotEmpty() ? " Last action: " + st.getProperty ("message", "").toString() : juce::String());

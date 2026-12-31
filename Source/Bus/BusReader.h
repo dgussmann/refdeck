@@ -79,28 +79,53 @@ public:
         }
     }
 
-    // Calls fn (songSample, trackIndices, blockPointers) for every complete block of n samples that all live tracks share,
-    // stepping by hop. Tracks that haven't sent anything for 1.5 s are left out.
+    // Calls fn (songSample, trackIndices, blockPointers) for every complete block of n samples, stepping by hop, with every
+    // live track that has that stretch of the song. A send that is silent for 1.5 s, lags far behind the others, or keeps
+    // jumping (its song position doesn't match the rest) is left out of those blocks instead of stopping the measurement.
     template <typename Fn> int frames (int n, int hop, Fn&& fn, int64_t now = nowMs())
     {
         std::vector<int> live;
-        for (int i = 0; i < kSlots; ++i) if (tracks[(size_t) i].owner != 0 && tracks[(size_t) i].live (now)) live.push_back (i);
+        for (int i = 0; i < kSlots; ++i) if (tracks[(size_t) i].owner != 0 && tracks[(size_t) i].live (now) && ! tracks[(size_t) i].data.empty()) live.push_back (i);
+        lastLive = (int) live.size(); lastUsed = 0;
         if (live.size() < 2) return 0;
-        int64_t start = INT64_MIN, end = INT64_MAX;
-        for (int i : live) { const auto& t = tracks[(size_t) i]; start = std::max (start, t.base); end = std::min (end, t.base + (int64_t) t.data.size()); }
-        if (end <= start) return 0;
-        if (cursor < start || cursor > end + n * 4)     // first time, or the song jumped
-            cursor = ((start + hop - 1) / hop) * (int64_t) hop;
+        // the song position most sends have reached: the median end
+        std::vector<int64_t> ends; for (int i : live) ends.push_back (tracks[(size_t) i].base + (int64_t) tracks[(size_t) i].data.size());
+        std::vector<int64_t> sorted = ends; std::sort (sorted.begin(), sorted.end());
+        const int64_t median = sorted[sorted.size() / 2];
+        const double sr = std::max (8000.0, tracks[(size_t) live[0]].sampleRate);
+        const int64_t slack = (int64_t) (0.75 * sr);
+        // in step: ends within 0.75 s of the median (a lagging send, or one off on another timeline, is out)
+        std::vector<int> step;
+        for (size_t k = 0; k < live.size(); ++k) if (std::llabs (ends[k] - median) <= slack) step.push_back (live[k]);
+        if (step.size() < 2) return 0;
+        int64_t end = INT64_MAX, earliest = INT64_MAX;
+        for (int i : step)
+        {
+            const auto& t = tracks[(size_t) i];
+            end = std::min (end, t.base + (int64_t) t.data.size());
+            earliest = std::min (earliest, t.base);
+        }
+        if (cursor < earliest || cursor > end + n * 4)     // first time, or the song jumped
+            cursor = ((earliest + hop - 1) / hop) * (int64_t) hop;
         int count = 0;
-        std::vector<const float*> ptr (live.size());
+        std::vector<int> idx; std::vector<const float*> ptr;
         while (cursor + n <= end)
         {
-            for (size_t k = 0; k < live.size(); ++k) { const auto& t = tracks[(size_t) live[k]]; ptr[k] = t.data.data() + (cursor - t.base); }
-            fn (cursor, live, ptr);
-            cursor += hop; ++count;
+            idx.clear(); ptr.clear();
+            for (int i : step)
+            {
+                const auto& t = tracks[(size_t) i];
+                if (t.base <= cursor && cursor + n <= t.base + (int64_t) t.data.size()) { idx.push_back (i); ptr.push_back (t.data.data() + (cursor - t.base)); }
+            }
+            if (idx.size() >= 2) { fn (cursor, idx, ptr); ++count; lastUsed = std::max (lastUsed, (int) idx.size()); }
+            cursor += hop;
         }
         return count;
     }
+
+    // for the Phasing page: sends with fresh audio, and how many the last blocks could use
+    int liveCount() const { return lastLive; }
+    int usedCount() const { return lastUsed; }
 
     const Track& track (int slot) const { return tracks[(size_t) slot]; }
     void resetCursor() { cursor = INT64_MIN / 2; }
@@ -110,6 +135,7 @@ private:
     std::vector<Track> tracks = std::vector<Track> ((size_t) kSlots);
     std::vector<float> tmp;
     int64_t cursor = INT64_MIN / 2;
+    int lastLive = 0, lastUsed = 0;
 };
 
 } // namespace refdeck::bus
