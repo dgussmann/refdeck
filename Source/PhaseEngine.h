@@ -1,4 +1,6 @@
 #pragma once
+#include <cstring>
+#include <algorithm>
 // Background thread for the Phasing page: reads RefDeck Send audio from the shared bus, lines the tracks up and feeds
 // the track-against-track analysis. Also talks to the RefDeck Setup script in Live (which places and removes the
 // sends and reports track faders) through two small JSON files in ~/Library/Application Support/RefDeck.
@@ -155,6 +157,8 @@ public:
                     }
                 for (auto& [n, mc] : muteCount) if (mc.first > 0 && mc.first == mc.second) muted.insert (n);   // muted only if every track of that name is
                 if (lanes != nullptr && ! parentOf.empty())
+                    lanes->markStale ([&parentOf] (const std::string& laneName) { return parentOf.count (laneName) != 0 || parentOf.count (baseTrackName (laneName)) != 0; });
+                if (lanes != nullptr && ! parentOf.empty())
                 {
                     const auto names = laneNames (reader);
                     for (int i = 0; i < refdeck::bus::kSlots; ++i)
@@ -216,6 +220,20 @@ public:
     }
 
 public:
+    // a lane's Live track name: without " [pre]", " (track)" or the " (2)" RefDeck adds when two tracks share a name
+    static std::string baseTrackName (std::string n)
+    {
+        auto cut = [&n] (const char* suf) { const size_t k = std::strlen (suf); if (n.size() > k && n.compare (n.size() - k, k, suf) == 0) { n.resize (n.size() - k); return true; } return false; };
+        cut (" [pre]");
+        if (! cut (" (track)") && n.size() > 4 && n.back() == ')')
+        {
+            const size_t open = n.rfind (" (");
+            if (open != std::string::npos && open + 2 < n.size() - 1
+                && std::all_of (n.begin() + (long) open + 2, n.end() - 1, [] (char c) { return c >= '0' && c <= '9'; }))
+                n.resize (open);
+        }
+        return n;
+    }
     static bool isPreName (const std::string& n) { return n.size() > 6 && n.compare (n.size() - 6, 6, " [pre]") == 0; }
 private:
     // unique lane names (two tracks can share a name in Live), in slot order

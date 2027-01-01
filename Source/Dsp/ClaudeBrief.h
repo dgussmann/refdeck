@@ -132,7 +132,8 @@ inline std::string buildClaudeBrief (const Document& report, const LaneStore& la
     const auto info = lanes.list();
     std::string mainName;
     for (auto& i : info) if (i.isMain) mainName = i.name;
-    const double extent = lanes.extentSec();
+    // the song as played now: up to the main output's last captured bar (old bars of other lanes don't stretch it)
+    const double extent = mainName.empty() ? lanes.extentSec() : lanes.extentSec (mainName);
     const double beatsPerBar = o.timeSigNum * 4.0 / std::max (1, o.timeSigDen);
     const double barSec = o.bpm > 0 ? beatsPerBar * 60.0 / o.bpm : 0.0;
     auto barOf = [&] (double sec) { return barSec > 0 ? (int) std::floor (sec / barSec) + 1 : 0; };
@@ -155,10 +156,11 @@ inline std::string buildClaudeBrief (const Document& report, const LaneStore& la
     }
 
     std::vector<LaneStore::Info> tracks;
-    int mutedLeftOut = 0;
+    int mutedLeftOut = 0, staleLeftOut = 0;
     for (auto& i : info)
         if (! i.isMain && ! i.isRef && i.capturedSec > 1.0 && i.name.find (" [pre]") == std::string::npos)
         {
+            if (i.stale) { ++staleLeftOut; continue; }            // no longer in the Live set
             if (i.muted) { ++mutedLeftOut; continue; }            // muted in Live: it never reaches the main output
             tracks.push_back (i);
         }
@@ -167,6 +169,9 @@ inline std::string buildClaudeBrief (const Document& report, const LaneStore& la
         if (mutedLeftOut > 0)
             s += "_" + std::to_string (mutedLeftOut) + " muted track" + (mutedLeftOut == 1 ? " is" : "s are") + " left out of the tables below: "
                  "a muted track never reaches the main output, even though its RefDeck Send still measures it._\n\n";
+        if (staleLeftOut > 0)
+            s += "_" + std::to_string (staleLeftOut) + " recorded track" + (staleLeftOut == 1 ? " is" : "s are") + " left out because no track of that name "
+                 "is in the Live set now (recorded from an earlier version of the set)._\n\n";
         auto shares = [&] (double t0, double t1, LaneBreakdownMode m)
         {
             std::map<std::string, float> v;

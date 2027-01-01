@@ -1501,6 +1501,14 @@ void RefDeckProcessor::drainMainLanes (refdeck::LaneStore& store)
     mainLaneFifo.finishedRead (n1 + n2);
 }
 
+void RefDeckProcessor::startNewLanesHistory()
+{
+    laneStore.clear();
+    laneStore.clearSnapshot();
+    lanesId = juce::Uuid().toDashedString();
+    lanesSavedGen = 0;
+}
+
 juce::File RefDeckProcessor::lanesFile() const
 {
     return PhaseEngine::supportDir().getChildFile ("Lanes").getChildFile (lanesId + ".rdlanes");

@@ -750,6 +750,32 @@ int main()
                 check (tw != std::string::npos && mt.find ("| Pad |", tw) == std::string::npos && mt.find ("1 muted track is left out") != std::string::npos,
                        "brief: muted tracks are left out of the track tables", 0);
             }
+            // a track from an earlier version of the set (no longer in Live), with bars long past the current song:
+            // no share, not in the tables, and the section table ends where the main output was last played
+            {
+                LaneStore sl;
+                check (sl.deserialise (st.serialise()), "lanes: copy for the stale test", 0);
+                sl.setMeta ("Group", true, ""); sl.setMeta ("Kick", false, "Group"); sl.setMeta ("Pad", false, "Group");
+                LaneFrameBuilder bo2; bo2.prepare (fs);
+                std::vector<float> old (48000 * 4, 0.3f);
+                for (int p = 0; p + 512 <= (int) old.size(); p += 512)   // "2-Sub Fm", recorded at 10:00-10:04 of an older, longer song
+                    bo2.push (old.data() + p, nullptr, 512, (int64_t) 48000 * 600 + p, [&] (int64_t i, const LaneFrame& f) { sl.add ("2-Sub Fm", i, f); });
+                sl.markStale ([] (const std::string& n) { return n == "Kick" || n == "Pad" || n == "Group"; });
+                bool staleFlag = false; for (auto& i : sl.list()) if (i.name == "2-Sub Fm") staleFlag = i.stale;
+                auto sc = sl.breakdown (1, 12, 50, LaneBreakdownMode::Peaks, LaneLevel::Tracks);
+                check (staleFlag && idx (sc, "2-Sub Fm") < 0 && sc.names.size() == 2, "lanes: a track no longer in the set is stale and gets no share", (double) sc.names.size());
+                check (std::abs (sl.extentSec ("Main") - sl.extentSec ("Kick")) < 0.2 && sl.extentSec() > 590.0, "lanes: the main output's own extent", sl.extentSec ("Main"));
+                const auto stxt = buildClaudeBrief (rep, sl, bo);
+                const auto tw2 = stxt.find ("## Tracks over the whole song");
+                check (tw2 != std::string::npos && stxt.find ("| 2-Sub Fm |", tw2) == std::string::npos && stxt.find ("1 recorded track is left out") != std::string::npos,
+                       "brief: tracks no longer in the set are left out", 0);
+                const auto secEnd = stxt.find ("## Tracks over the whole song");
+                check (stxt.substr (0, secEnd).find ("| 297-") == std::string::npos && stxt.substr (0, secEnd).find ("| - | - | - |") == std::string::npos,
+                       "brief: the section table stops at the last bar played", 0);
+                sl.markStale ([] (const std::string&) { return true; });
+                bool back = true; for (auto& i : sl.list()) if (i.stale) back = false;
+                check (back, "lanes: a track that is back in the set counts again", 0);
+            }
             LaneStore none;
             check (buildClaudeBrief (rep, none, BriefOptions()).find ("No per-track data") != std::string::npos, "brief: says when there's no per-track data", 0);
         }

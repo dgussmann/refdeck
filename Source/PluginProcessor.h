@@ -301,6 +301,11 @@ private:
     uint64_t lanesSavedGen = 0;
     juce::File lanesFile() const;
     void saveLanes();
+public:
+    // Reset analysis: clears the recorded lanes and keeps them in a new file from now on, so a copy of this Live set
+    // (Save As) no longer shares one lanes history with the set it came from
+    void startNewLanesHistory();
+private:
     void loadLanes();
 
     // graphics-latency delay line

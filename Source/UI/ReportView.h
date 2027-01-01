@@ -314,7 +314,7 @@ public:
 
         createBtn.setTooltip ("Compare the analysed part of your mix with the references and write the report");
         pauseBtn.setTooltip ("Stop adding to the mix analysis (for example while you play other songs through the project)");
-        resetBtn.setTooltip ("Throw away the mix analysis (and the Phasing page's results, which feed the report) and start again - do this after changing the mix");
+        resetBtn.setTooltip ("Throw away the mix analysis, the Phasing page's results and the recorded Lanes (they all feed the report and the brief) and start again - do this after changing the mix");
         pdfBtn.setTooltip ("Save the report as a PDF file");
         wordBtn.setTooltip ("Save the report as a Word document (.docx)");
         revealBtn.setTooltip ("Show the saved file in the Finder");
@@ -322,7 +322,7 @@ public:
         createBtn.onClick = [this] { createReport(); };
         pauseBtn.onClick  = [this] { proc.reportEngine.captureEnabled.store (! pauseBtn.getToggleState()); tick(); };
         // the phasing findings join the report, so a fresh report starts them afresh too
-        resetBtn.onClick  = [this] { proc.reportEngine.resetMix(); proc.phaseEngine.reset(); message = "Mix and phasing analysis cleared. Play the song again to measure it."; tick(); };
+        resetBtn.onClick  = [this] { proc.reportEngine.resetMix(); proc.phaseEngine.reset(); proc.startNewLanesHistory(); message = "Mix analysis, phasing and lanes cleared. Play the song from the start to measure it again."; tick(); };
         pdfBtn.onClick    = [this] { save (false); };
         wordBtn.onClick   = [this] { save (true); };
         revealBtn.onClick = [this] { if (lastSaved.existsAsFile()) lastSaved.revealToUser(); };
@@ -468,7 +468,7 @@ private:
                 for (auto& x : v) if (x.second >= 0.05f && x.first.find (" [pre]") == std::string::npos) o.peakOwners.push_back (x);
             }
             for (auto& i : proc.laneStore.list())                                            // are the drums already clipped?
-                if (! i.isMain && ! i.isRef && ! i.isGroup && ! i.muted && refdeck::isKickOrSnareName (i.name) && i.name.find (" [pre]") == std::string::npos)
+                if (! i.isMain && ! i.isRef && ! i.isGroup && ! i.muted && ! i.stale && refdeck::isKickOrSnareName (i.name) && i.name.find (" [pre]") == std::string::npos)
                 {
                     if (known && share[i.name] < 0.03f) continue;                            // never reaches the top: nothing to gain
                     if (const float c = proc.laneStore.hitCrest (i.name); c > 0) o.drumHitCrest.push_back ({ i.name, c });
