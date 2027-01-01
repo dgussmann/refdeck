@@ -21,7 +21,7 @@ public:
         pauseBtn.setColour (juce::TextButton::buttonOnColourId, Theme::warn.withAlpha (0.55f));
         addBtn.setColour (juce::TextButton::buttonColourId, Theme::loop.withAlpha (0.45f));
 
-        addBtn.setTooltip ("Live only: the RefDeck Setup script puts a RefDeck Send at the end of every track (not on groups, returns or the master)");
+        addBtn.setTooltip ("Live only: the RefDeck Setup script puts a RefDeck Send at the end of every track (not on groups, returns or the master), and moves any send that is not the last device to the end");
         removeBtn.setTooltip ("Live only: removes every RefDeck Send from the set (do this before you archive or share the project)");
         resetBtn.setTooltip ("Clear the phasing results: throws away the measurements and findings on this page and takes them out of the mix report. "
                              "The sends stay on your tracks - play the song again to measure afresh");

@@ -35,7 +35,7 @@ class RefDeckSetup(ControlSurface):
         self._queue = []          # (action, track) still to do, one per display tick so Live stays responsive
         self._last_seq = self._read_last_seq()
         self._message = "Ready."
-        self._result = {"added": 0, "removed": 0, "skipped": 0, "errors": 0}
+        self._result = {"added": 0, "removed": 0, "moved": 0, "skipped": 0, "errors": 0}
         self._restore_track = None
         self._send_item = None
         self._builder = TemplateBuilder(self, BUILD_LOG)
@@ -118,12 +118,19 @@ class RefDeckSetup(ControlSurface):
                 self._write_status()
                 return
             for t in self.song().tracks:
+                if self._has_send(t):
+                    # already has one: make sure it is the last device, so it measures what the track really sends
+                    if not self._send_is_last(t):
+                        self._queue.append(("move", t))
+                    else:
+                        self._result["skipped"] += 1
+                    continue
                 reason = self._skip_reason(t, skip_muted, skip_empty)
-                if reason is None and not self._has_send(t):
+                if reason is None:
                     self._queue.append(("add", t))
                 else:
                     self._result["skipped"] += 1
-            self._message = "Adding RefDeck Send to %d tracks..." % len(self._queue)
+            self._message = "Adding or moving RefDeck Send on %d tracks..." % len(self._queue)
         elif action == "remove":
             for t in list(self.song().tracks) + list(self.song().return_tracks):
                 if self._has_send(t):
@@ -175,6 +182,31 @@ class RefDeckSetup(ControlSurface):
     def _has_send(self, t):
         return any(d.name.startswith(SEND_NAME) for d in t.devices)
 
+    def _send_is_last(self, t):
+        devs = list(t.devices)
+        return len(devs) > 0 and devs[-1].name.startswith(SEND_NAME)
+
+    def _move_send_to_end(self, t):
+        devs = list(t.devices)
+        idx = [i for i, d in enumerate(devs) if d.name.startswith(SEND_NAME)]
+        if not idx or idx[-1] == len(devs) - 1:
+            return False
+        last = idx[-1]                 # the last send on the track (an earlier one may be a deliberate [pre] send)
+        song = self.song()
+        if hasattr(song, "move_device"):
+            try:
+                song.move_device(devs[last], t, len(devs))
+            except Exception:
+                song.move_device(devs[last], t, len(devs) - 1)
+        else:
+            # older Live: take it out and load a fresh one after the last device
+            t.delete_device(last)
+            song.view.selected_track = t
+            if len(t.devices) > 0:
+                song.view.select_device(t.devices[-1])
+            Live.Application.get_application().browser.load_item(self._find_send_item())
+        return self._send_is_last(t)
+
     # ---------------------------------------------------------------- doing the work, one track per tick
     def _step(self):
         action, t = self._queue.pop(0)
@@ -186,6 +218,12 @@ class RefDeckSetup(ControlSurface):
                         self.song().view.select_device(t.devices[-1])   # load after the last device
                     Live.Application.get_application().browser.load_item(self._find_send_item())
                     self._result["added"] += 1
+            elif action == "move":
+                if self._move_send_to_end(t):
+                    self._result["moved"] += 1
+                else:
+                    self._result["errors"] += 1
+                    self.log_message("RefDeck Setup: couldn't move RefDeck Send to the end of %s" % t.name)
             elif action == "remove":
                 for i in reversed(range(len(t.devices))):
                     if t.devices[i].name.startswith(SEND_NAME):
@@ -204,6 +242,8 @@ class RefDeckSetup(ControlSurface):
             parts.append("added %d" % r["added"])
         if r["removed"]:
             parts.append("removed %d" % r["removed"])
+        if r.get("moved"):
+            parts.append("moved %d to the end of the chain" % r["moved"])
         if r["skipped"]:
             parts.append("skipped %d (groups, muted, empty or already done)" % r["skipped"])
         if r["errors"]:
